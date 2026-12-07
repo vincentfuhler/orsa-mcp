@@ -37,25 +37,42 @@ Original-mslicer (GUI/CLI) separat, falls gewünscht:
 cd ~/code/mslicer/upstream && cargo build -r -p mslicer -p slicer -p goo_format
 ```
 
-## 3. MCP-Server in Claude Code registrieren
-Für alle Projekte (User-Scope):
+## 3. mslicer-GUI mit Live-Ansicht (Fork) bauen
 ```bash
-claude mcp add --scope user mslicer-ai -- "$HOME/code/mslicer/mslicer-ai/target/release/mslicer-mcp"
+cd ~/code/mslicer/upstream && git checkout mslicer-ai-live && cargo build -r -p mslicer
 ```
+Der MCP-Server findet die GUI automatisch unter `../upstream/target/release/mslicer` (sonst `MSLICER_GUI` setzen)
+und startet sie mit `--live`. Manuell: `~/code/mslicer/upstream/target/release/mslicer --live`.
+
+## 4. MCP-Server in Claude Code registrieren
+Für alle Projekte (User-Scope), Live-Ansicht automatisch an:
+```bash
+claude mcp add --scope user -e MSLICER_LIVE=1 mslicer-ai -- "$HOME/code/mslicer/mslicer-ai/target/release/mslicer-mcp"
+```
+Claude Desktop (Chat): in `~/Library/Application Support/Claude/claude_desktop_config.json` unter `mcpServers`
+denselben Befehl mit `"env": {"MSLICER_LIVE": "1"}` eintragen, danach Claude Desktop neu starten.
+
+| Variable | Wirkung |
+|---|---|
+| `MSLICER_LIVE=1` | Live-Ansicht beim ersten Schritt öffnen (GUI wird bei Bedarf gestartet) |
+| `MSLICER_LIVE_PORT` | Port (Standard 47830) |
+| `MSLICER_GUI` | Pfad zur mslicer-GUI |
+
+Ohne `MSLICER_LIVE` lässt sich die Ansicht per Tool `live_view` öffnen.
 Prüfen:
 ```bash
 claude mcp list
 ```
-In Claude Code danach `/mcp` → `mslicer-ai` sollte „connected“ mit 7 Tools zeigen.
+In Claude Code danach `/mcp` → `mslicer-ai` sollte „connected“ mit 8 Tools zeigen.
 
 Nach jedem `cargo build -r` ist die neue Version aktiv, sobald Claude Code den Server neu startet (`/mcp` → reconnect oder neue Sitzung).
 
-## 4. Erster Lauf
+## 5. Erster Lauf
 In Claude Code, im Verzeichnis `mslicer-ai` (damit `CLAUDE.md` greift):
 
 > Lade testdata/island_hook.stl, schlag 3 Orientierungen vor, nimm die beste, generiere Stützen, zeig mir iso + front und slice nach out/hook.goo.
 
-## 5. Fehlersuche
+## 6. Fehlersuche
 - Server startet nicht: Binary direkt aufrufen – `target/release/mslicer-mcp --version`.
 - stdout ist das MCP-Protokoll; Logs gehen nach stderr.
 - Belichtungswerte im Profil sind **Platzhalter** → vor dem ersten echten Druck kalibrieren (`profiles/elegoo-saturn-4-ultra-16k.toml`, Sektion `[exposure]`).

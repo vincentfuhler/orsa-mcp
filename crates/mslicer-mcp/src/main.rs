@@ -1,6 +1,7 @@
 //! Lokaler MCP-Server (stdio) für den mslicer-ai-Workflow.
 //! stdout gehört dem Protokoll – Logs nur nach stderr.
 
+mod live;
 mod session;
 
 use analyze::{AnalysisParams, Cosmetic};
@@ -14,14 +15,43 @@ use rmcp::{
     schemars, tool, tool_handler, tool_router,
 };
 use serde::Deserialize;
+use live::LiveLink;
 use session::{Overlay, Session};
 use std::sync::{Arc, Mutex};
 use supportgen::{EditOp, SupportParams};
 
+struct State {
+    s: Session,
+    live: LiveLink,
+}
+
 #[derive(Clone)]
 struct Server {
-    state: Arc<Mutex<Session>>,
+    state: Arc<Mutex<State>>,
     tool_router: ToolRouter<Self>,
+}
+
+/// Was nach einem erfolgreichen Schritt in der Live-Ansicht passieren soll.
+struct Push {
+    status: String,
+    scene: bool,
+    sliced: Option<std::path::PathBuf>,
+}
+
+impl Push {
+    fn status(text: impl Into<String>) -> Self {
+        Self { status: text.into(), scene: false, sliced: None }
+    }
+    fn scene(text: impl Into<String>) -> Self {
+        Self { status: text.into(), scene: true, sliced: None }
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct LiveArgs {
+    /// "open" (Standard): Live-Ansicht in mslicer öffnen (GUI wird bei Bedarf gestartet);
+    /// "close": nicht mehr senden; "status": Zustand abfragen.
+    action: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -101,18 +131,43 @@ fn json<T: serde::Serialize>(r: Result<T, McpError>) -> Result<CallToolResult, M
 
 impl Server {
     fn new() -> Self {
-        Self { state: Arc::new(Mutex::new(Session::default())), tool_router: Self::tool_router() }
+        let mut live = LiveLink::from_env();
+        if let Ok(p) = session::load_profile("elegoo-saturn-4-ultra-16k") {
+            live.set_platform(p.printer.resolution_px, p.printer.build_volume_mm);
+        }
+        Self { state: Arc::new(Mutex::new(State { s: Session::default(), live })), tool_router: Self::tool_router() }
     }
 
-    /// Rechenintensives aus dem async-Kontext heraus.
+    /// Rechenintensives aus dem async-Kontext heraus; danach Live-Ansicht aktualisieren.
     async fn with<T: Send + 'static>(
         &self,
+        name: &'static str,
         f: impl FnOnce(&mut Session) -> anyhow::Result<T> + Send + 'static,
+        push: impl FnOnce(&Session, &T) -> Push + Send + 'static,
     ) -> Result<T, McpError> {
         let st = self.state.clone();
         tokio::task::spawn_blocking(move || {
-            let mut s = st.lock().map_err(|_| anyhow::anyhow!("Sitzung blockiert (Panic in vorherigem Aufruf)"))?;
-            f(&mut s)
+            let mut g = st.lock().map_err(|_| anyhow::anyhow!("Sitzung blockiert (Panic in vorherigem Aufruf)"))?;
+            let State { s, live } = &mut *g;
+            match f(s) {
+                Ok(v) => {
+                    let p = push(s, &v);
+                    live.status_line(&format!("{name}: {}", p.status));
+                    if p.scene {
+                        if let Some((title, objs)) = s.live_scene() {
+                            live.scene(&title, &objs);
+                        }
+                    }
+                    if let Some(path) = &p.sliced {
+                        live.sliced(path);
+                    }
+                    Ok(v)
+                }
+                Err(e) => {
+                    live.status_line(&format!("{name}: Fehler – {e}"));
+                    Err(e)
+                }
+            }
         })
         .await
         .map_err(|e| McpError::internal_error(e.to_string(), None))?
@@ -124,32 +179,73 @@ impl Server {
 impl Server {
     #[tool(description = "STL laden (setzt Sitzung zurück). Liefert Maße, Volumen, Wasserdichtheit, Warnungen.")]
     async fn load_mesh(&self, Parameters(a): Parameters<LoadMeshArgs>) -> Result<CallToolResult, McpError> {
-        json(self.with(move |s| s.load_mesh(&a.path, a.scale, a.cosmetic)).await)
+        json(
+            self.with("load_mesh", move |s| s.load_mesh(&a.path, a.scale, a.cosmetic), |_, i| {
+                let s = i.size_mm;
+                Push::scene(format!("{} Dreiecke, {:.1} × {:.1} × {:.1} mm{}", i.triangles, s[0], s[1], s[2],
+                    if i.warnings.is_empty() { String::new() } else { format!(" – {} Warnung(en)", i.warnings.len()) }))
+            })
+            .await,
+        )
     }
 
     #[tool(description = "Druckbarkeitsanalyse für eine Rotation: Inseln, Überhangfläche, Saugnäpfe, Harzfallen, \
 geschlossene Hohlräume, Querschnitt/Abzugsfläche je Schicht, Narben auf Sichtflächen. Setzt die aktuelle Rotation.")]
     async fn analyze(&self, Parameters(a): Parameters<AnalyzeArgs>) -> Result<CallToolResult, McpError> {
-        json(self.with(move |s| s.analyze(a.rotation_deg, a.params, a.cosmetic)).await)
+        json(
+            self.with("analyze", move |s| s.analyze(a.rotation_deg, a.params, a.cosmetic), |_, a| {
+                let r = a.rotation_deg;
+                Push::scene(format!(
+                    "[{:.0}, {:.0}, {:.0}]° → Inseln {}, Überhang {:.0} mm², Saugnäpfe {}, Harzfallen {}, Hohlräume {}, max. Abzug {:.0} mm²",
+                    r[0], r[1], r[2], a.islands.count, a.overhang.area_mm2, a.suction_cups.len(), a.resin_traps.len(),
+                    a.closed_cavities.len(), a.cross_section.max_peel_area_mm2
+                ))
+            })
+            .await,
+        )
     }
 
     #[tool(description = "Orientierungsvorschläge mit Score (kleiner = besser), Einzeltermen, Kennzahlen und Begründung. \
 Ändert die aktuelle Rotation nicht – gewählte Rotation danach an analyze übergeben.")]
     async fn suggest_orientations(&self, Parameters(a): Parameters<SuggestArgs>) -> Result<CallToolResult, McpError> {
-        json(self.with(move |s| s.suggest(a.n.unwrap_or(5), a.constraints)).await)
+        json(
+            self.with("suggest_orientations", move |s| s.suggest(a.n.unwrap_or(5), a.constraints), |_, v| {
+                let top: Vec<String> = v
+                    .iter()
+                    .take(3)
+                    .map(|o| format!("#{} [{:.0}, {:.0}, {:.0}]° Score {:.2}", o.rank, o.rotation_deg[0], o.rotation_deg[1], o.rotation_deg[2], o.score))
+                    .collect();
+                Push::status(format!("{} Vorschläge – {}", v.len(), top.join(" · ")))
+            })
+            .await,
+        )
     }
 
     #[tool(description = "Deterministische Punktstützen + Raft für die aktuelle (oder angegebene) Rotation erzeugen \
 und per Raster verifizieren. Report listet Stützen (IDs, Kontakt im Analyse-Rahmen) und ungestützte Inseln.")]
     async fn generate_supports(&self, Parameters(a): Parameters<GenerateArgs>) -> Result<CallToolResult, McpError> {
-        json(self.with(move |s| s.generate_supports(a.rotation_deg, a.params)).await)
+        json(
+            self.with("generate_supports", move |s| s.generate_supports(a.rotation_deg, a.params), |_, r| {
+                Push::scene(format!(
+                    "{} Stützen ({} auf Modell), offene Inseln {}, längste {:.0} mm",
+                    r.count, r.on_model, r.unsupported_islands.len(), r.max_support_length_mm
+                ))
+            })
+            .await,
+        )
     }
 
     #[tool(description = "Stützen gezielt ändern: add {x,y,z?}, remove {id}, remove_in_radius {x,y,z?,radius_mm}, \
 move {id,x,y,z?}, set_size {ids,tip_diameter_mm?,shaft_diameter_mm?}, support_islands. Koordinaten im Analyse-Rahmen. \
 Danach automatische Verifikation.")]
     async fn edit_supports(&self, Parameters(a): Parameters<EditArgs>) -> Result<CallToolResult, McpError> {
-        json(self.with(move |s| s.edit_supports(&a.ops)).await)
+        let n_ops = a.ops.len();
+        json(
+            self.with("edit_supports", move |s| s.edit_supports(&a.ops), move |_, r| {
+                Push::scene(format!("{n_ops} Änderung(en) → {} Stützen, offene Inseln {}", r.count, r.unsupported_islands.len()))
+            })
+            .await,
+        )
     }
 
     #[tool(description = "PNG-Ansichten mit Overlays rendern (Überhänge orange, Sichtflächen blau, Überhang auf Sichtfläche \
@@ -159,7 +255,13 @@ magenta, Stützen/Raft grün, Inseln rote Punkte, Plattformgitter 5 mm).")]
         let overlay = a.overlay.unwrap_or_default();
         let size = a.size.unwrap_or(768);
         let save_dir = a.save_dir.clone();
-        let imgs = match self.with(move |s| s.render(&views, &overlay, size)).await {
+        let imgs = match self
+            .with("render", move |s| s.render(&views, &overlay, size), |_, imgs| {
+                let names: Vec<String> = imgs.iter().map(|(v, _)| format!("{v:?}").to_lowercase()).collect();
+                Push::status(format!("Ansichten geprüft: {}", names.join(", ")))
+            })
+            .await
+        {
             Ok(i) => i,
             Err(e) => return json::<()>(Err(e)),
         };
@@ -182,7 +284,46 @@ magenta, Stützen/Raft grün, Inseln rote Punkte, Plattformgitter 5 mm).")]
     #[tool(description = "Modell (+ Stützen/Raft, falls vorhanden) mit mslicer zu .goo slicen, Datei zurücklesen und prüfen. \
 Verweigert, solange ungestützte Inseln existieren.")]
     async fn slice(&self, Parameters(a): Parameters<SliceArgs>) -> Result<CallToolResult, McpError> {
-        json(self.with(move |s| s.slice(&a.profile, &a.out, a.offset_mm)).await)
+        json(
+            self.with("slice", move |s| s.slice(&a.profile, &a.out, a.offset_mm), |_, r| Push {
+                status: format!("{} Schichten, {:.0} min, {:.1} ml → {}", r.layers, r.print_time_min, r.resin_ml, r.output),
+                scene: false,
+                sliced: Some(r.output.clone().into()),
+            })
+            .await,
+        )
+    }
+
+    #[tool(description = "Live-Ansicht in der mslicer-GUI steuern: action \"open\" (Standard; startet mslicer mit --live, \
+falls nötig), \"close\" oder \"status\". Danach erscheint jeder Schritt (Modell, Rotation, Stützen, Inseln, Slice-Ergebnis) \
+live im mslicer-Fenster, inkl. Protokoll unten rechts.")]
+    async fn live_view(&self, Parameters(a): Parameters<LiveArgs>) -> Result<CallToolResult, McpError> {
+        let action = a.action.unwrap_or_else(|| "open".into());
+        let st = self.state.clone();
+        let r = tokio::task::spawn_blocking(move || -> anyhow::Result<live::LiveStatus> {
+            let mut g = st.lock().map_err(|_| anyhow::anyhow!("Sitzung blockiert"))?;
+            let State { s, live } = &mut *g;
+            match action.as_str() {
+                "open" => {
+                    live.open()?;
+                    live.status_line("Live-Ansicht geöffnet");
+                    if let Some((title, objs)) = s.live_scene() {
+                        live.scene(&title, &objs);
+                    }
+                }
+                "close" => {
+                    live.status_line("Live-Ansicht beendet");
+                    live.close();
+                }
+                "status" => {}
+                other => anyhow::bail!("Unbekannte action '{other}' (open|close|status)"),
+            }
+            Ok(live.status())
+        })
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?
+        .map_err(err);
+        json(r)
     }
 }
 

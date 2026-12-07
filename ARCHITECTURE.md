@@ -35,7 +35,16 @@ STL ─► meshkit ─► orient ──(Rotation)──► analyze ─► suppor
 2. Backend-Trennung: die Kern-Crates hängen nicht an mslicer und bleiben mit anderem Druck-Backend nutzbar.
 3. Die Druckdatei entsteht trotzdem ausschließlich über mslicer → keine zweite Wahrheit beim eigentlichen Druck.
 
-### Fork nötig? **Nein.**
+### Fork: nur für die GUI-Live-Ansicht (entschieden 2026-12-07)
+Branch **`mslicer-ai-live`** im mslicer-Checkout (`../upstream`). Grund: Der Nutzer soll live sehen, was Claude tut
+(wie bei SolidCraft). Die mslicer-GUI hat keine Schnittstelle für Updates von außen – sie lädt Dateien nur beim Start
+oder per Dialog. Der Fork ist bewusst klein (neues Modul `mslicer/src/system/live.rs`, ~18 Zeilen in bestehenden Dateien):
+- `mslicer --live` lauscht auf `127.0.0.1:47830` (`MSLICER_LIVE_PORT`), JSON pro Zeile: `scene` (STL-Pfade im
+  Plattform-Rahmen, ersetzt nur die eigenen Live-Modelle), `status` (Protokollfenster unten rechts), `sliced` (.goo laden), `clear`.
+- Ohne `--live` verhält sich mslicer exakt wie Upstream → Rebase auf neue Upstream-Versionen bleibt einfach.
+- Der MCP-Server (`crates/mslicer-mcp/src/live.rs`) pusht nach jedem Schritt Statuszeile und Szene; startet die GUI bei Bedarf selbst.
+
+Slicing (`slice-bridge`) nutzt weiterhin **nur die öffentliche API** des unveränderten Upstream-Commits:
 Alles läuft über die öffentliche API (`slicer::slicer::{Slicer, SlicerModel}`, `slicer::util::export_raster`,
 `slicer::geometry::mesh::Mesh`, `goo_format::File`, `common::*`). Bezug als git-Dependency auf einen festen Commit.
 Upstream-Befunde (Kandidaten für PRs statt Fork):

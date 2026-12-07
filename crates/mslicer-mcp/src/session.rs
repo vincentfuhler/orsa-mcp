@@ -12,12 +12,13 @@ use slice_bridge::SliceReport;
 use std::path::{Path, PathBuf};
 use supportgen::{EditOp, SupportParams, SupportReport, SupportSet};
 
+use crate::live::SceneObject;
+
 pub const BUILTIN_PROFILES: &[(&str, &str)] =
     &[("elegoo-saturn-4-ultra-16k", include_str!("../../../profiles/elegoo-saturn-4-ultra-16k.toml"))];
 
 #[derive(Default)]
 pub struct Session {
-    #[allow(dead_code)]
     pub path: Option<PathBuf>,
     pub mesh: Option<Mesh>,
     pub rotation: [f32; 3],
@@ -221,6 +222,63 @@ impl Session {
             rep.warnings.push("Belichtungswerte sind Platzhalter – vor echtem Druck für das Harz kalibrieren".into());
         }
         Ok(rep)
+    }
+}
+
+impl Session {
+    /// Aktuelle Szene im Druck-Rahmen für die Live-Ansicht (mslicer-GUI).
+    pub fn live_scene(&self) -> Option<(String, Vec<SceneObject>)> {
+        let model = self.mesh.as_ref()?;
+        let (oriented, _) = model.oriented(self.rotation);
+        let name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Modell".into());
+        let r = self.rotation;
+        let mut objs = Vec::new();
+        let (islands, z_off) = match &self.supports {
+            Some(set) => {
+                let (m, s) = supportgen::print_meshes(&oriented, set);
+                objs.push(SceneObject { name: format!("{name} (mslicer-ai)"), mesh: m, color: [0.72, 0.72, 0.78] });
+                objs.push(SceneObject {
+                    name: format!("Stützen + Raft ({})", set.supports.len()),
+                    mesh: s,
+                    color: [0.15, 0.7, 0.3],
+                });
+                let isl = self.support_report.as_ref().map(|r| r.unsupported_islands.clone()).unwrap_or_default();
+                (isl, set.model_z_offset())
+            }
+            None => {
+                objs.push(SceneObject { name: format!("{name} (mslicer-ai)"), mesh: oriented, color: [0.72, 0.72, 0.78] });
+                let isl = self
+                    .analysis
+                    .as_ref()
+                    .filter(|a| a.rotation_deg == self.rotation)
+                    .map(|a| a.islands.items.clone())
+                    .unwrap_or_default();
+                (isl, 0.0)
+            }
+        };
+        if !islands.is_empty() {
+            let mut markers = Mesh::default();
+            for i in &islands {
+                markers.append(&meshkit::primitives::sphere(
+                    V3::new(i.anchor_mm[0], i.anchor_mm[1], i.z_mm + z_off),
+                    0.8,
+                    16,
+                ));
+            }
+            objs.push(SceneObject {
+                name: format!("Inseln ({}) – Marker, nicht drucken", islands.len()),
+                mesh: markers,
+                color: [0.95, 0.1, 0.1],
+            });
+        }
+        let sup = self.supports.as_ref().map(|s| format!(" · {} Stützen", s.supports.len())).unwrap_or_default();
+        let title = format!("{name} · Rotation [{:.0}, {:.0}, {:.0}]°{sup}", r[0], r[1], r[2]);
+        Some((title, objs))
     }
 }
 

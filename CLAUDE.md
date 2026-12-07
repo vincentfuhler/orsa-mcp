@@ -9,6 +9,7 @@ Du bist der **Pilot**: wählst Orientierung und Parameter, liest Analyse und Ren
 - Keine Druckfreigabe behaupten. Ergebnis heißt „theoretisch druckbar“, solange Belichtungswerte Platzhalter sind.
 
 ## Ablauf
+0. Live-Ansicht: Der Nutzer sieht jeden Schritt im mslicer-Fenster (Modell, Stützen grün, Inseln als rote Kugeln, Protokoll unten rechts). Ist sie nicht automatisch an (`MSLICER_LIVE=1`), zu Beginn `live_view` aufrufen. Ein Ausfall der Live-Ansicht blockiert nichts – `live_view {action:"status"}` zeigt den Fehler.
 1. `load_mesh(path)` – Warnungen lesen. Nicht wasserdicht / gekippte Normalen → **abbrechen**, Reparatur empfehlen.
    Sichtflächen erfragen, falls unklar („welche Seite muss schön sein?“) → `cosmetic` (Normalkegel in Modellkoordinaten).
 2. `suggest_orientations(n=5)` – Top 3 mit Begründung zeigen. Bei Bedarf Gewichte anpassen (`constraints.weights`), z. B. `cosmetic_scars` hoch, `height` runter.
