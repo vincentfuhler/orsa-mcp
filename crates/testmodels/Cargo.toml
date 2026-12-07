@@ -1,0 +1,15 @@
+[package]
+name = "testmodels"
+description = "Selbst erzeugte Test-Geometrien (keine Fremdmodelle)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+meshkit.workspace = true
+
+[[bin]]
+name = "gen-testmodels"
+path = "src/main.rs"

@@ -1,0 +1,30 @@
+# Elegoo Saturn 4 Ultra 16K
+# Pixelgröße wird NICHT eingetragen, sondern berechnet: 211.68/15120 = 0.0140 mm, 118.37/6230 = 0.0190 mm.
+# `pixel_size_um_claimed` dient nur der Gegenprüfung (Validierung schlägt bei >0.5 µm Abweichung fehl).
+
+[printer]
+name = "Elegoo Saturn 4 Ultra 16K"
+source = "Herstellerangaben (Elegoo, öffentlich: 15120×6230 px, 211.68×118.37×220 mm, 14×19 µm); identisch mit mslicer assets/printers.toml (validated=true). Keine Profildatei kopiert."
+format = "goo"
+resolution_px = [15120, 6230]
+build_volume_mm = [211.68, 118.37, 220.0]
+pixel_size_um_claimed = [14.0, 19.0]
+tilting_vat = true
+
+[exposure]
+# PLATZHALTER – resin-abhängig. Vor dem ersten echten Druck mit einem Belichtungstest
+# (z. B. Cones-/Resin-Validation-Matrix) für das konkrete Harz kalibrieren.
+source = "Platzhalter (konservative Startwerte, nicht kalibriert) – mslicer-CLI-Defaults für Hub/Geschwindigkeit"
+layer_height_mm = 0.05
+bottom_layers = 4
+transition_layers = 6
+exposure_s = 2.5
+bottom_exposure_s = 30.0
+exposure_delay_s = 1.0
+pwm_percent = 100.0
+lift_distance_mm = 5.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 150.0
+bottom_lift_distance_mm = 5.0
+bottom_lift_speed_mm_min = 65.0
+bottom_retract_speed_mm_min = 150.0

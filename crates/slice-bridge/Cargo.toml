@@ -1,0 +1,22 @@
+[package]
+name = "slice-bridge"
+description = "Adapter zu mslicer (GPL-3.0-only): Szene → SliceConfig → .goo/.ctb/.nanodlp, plus Rücklese-Prüfung"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+meshkit.workspace = true
+nalgebra.workspace = true
+profile.workspace = true
+schemars.workspace = true
+serde.workspace = true
+mslicer-slicer.workspace = true
+mslicer-common.workspace = true
+mslicer-goo.workspace = true
+
+[dev-dependencies]
+testmodels.workspace = true

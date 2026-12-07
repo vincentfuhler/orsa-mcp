@@ -1,0 +1,228 @@
+//! Einzige Stelle, die mslicer-Code linkt. Nutzt nur dessen öffentliche API
+//! (`slicer::slicer::Slicer`, `slicer::util::export_raster`, `goo_format::File`).
+
+use anyhow::{Context, Result, bail};
+use image::RgbaImage;
+use meshkit::Mesh;
+use mslicer_common::{
+    progress::Progress,
+    serde::{DynamicSerializer, SliceDeserializer},
+    slice::{ExposureConfig, Height, SliceConfig, SliceMode, SlicedFile, Supersample, format::RasterFormat},
+    units::{Milimeters, MilimetersPerMinute, Seconds},
+};
+use mslicer_slicer::{
+    geometry::{bounds::Bounds3D, mesh::Mesh as MsMesh},
+    slicer::{Slicer, SlicerModel},
+    util::export_raster,
+};
+use nalgebra::{Vector2, Vector3};
+use profile::Profile;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SliceReport {
+    pub output: String,
+    pub format: String,
+    pub printer: String,
+    pub layers: u32,
+    pub layer_height_mm: f32,
+    pub height_mm: f32,
+    pub print_time_min: f32,
+    pub file_size_bytes: u64,
+    /// Gesamtvolumen laut Rasterung (Modell + Stützen + Raft), ml.
+    pub resin_ml: f32,
+    pub max_layer_area_mm2: f32,
+    pub footprint_mm: [f32; 2],
+    pub verified: Verification,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Verification {
+    /// Datei wurde neu eingelesen und dekodiert.
+    pub decoded: bool,
+    pub decoded_layers: usize,
+    pub resolution: [u32; 2],
+    pub nonempty_layers: usize,
+    pub first_empty_layer: Option<usize>,
+}
+
+pub fn slice_config(p: &Profile) -> SliceConfig {
+    let e = &p.exposure;
+    let exp = |t: f32, lift: f32, ls: f32, rs: f32| ExposureConfig {
+        exposure_time: Seconds::new(t),
+        exposure_delay: Seconds::new(e.exposure_delay_s),
+        pwm: (e.pwm_percent.clamp(0.0, 100.0) * 2.55) as u8,
+        lift_distance: Milimeters::new(lift),
+        lift_speed: MilimetersPerMinute::new(ls).convert(),
+        retract_speed: MilimetersPerMinute::new(rs).convert(),
+    };
+    SliceConfig {
+        mode: SliceMode::Raster,
+        supersample: Supersample::splat(1),
+        exposure_remap: Default::default(),
+        platform_resolution: Vector2::new(p.printer.resolution_px[0], p.printer.resolution_px[1]),
+        platform_size: Vector3::from(p.printer.build_volume_mm).map(Milimeters::new),
+        slice_height: Milimeters::new(e.layer_height_mm),
+        exposure_config: exp(e.exposure_s, e.lift_distance_mm, e.lift_speed_mm_min, e.retract_speed_mm_min),
+        first_exposure_config: exp(
+            e.bottom_exposure_s,
+            e.bottom_lift_distance_mm,
+            e.bottom_lift_speed_mm_min,
+            e.bottom_retract_speed_mm_min,
+        ),
+        first_layers: Height::Layers(e.bottom_layers),
+        transition_layers: Height::Layers(e.transition_layers),
+    }
+}
+
+/// `meshes`: Druck-Rahmen (mm, Plattform z=0, XY relativ zur Plattformmitte nach `offset_mm`).
+pub fn slice(meshes: &[&Mesh], profile: &Profile, offset_mm: [f32; 2], out: &Path, preview: Option<&RgbaImage>) -> Result<SliceReport> {
+    let cfg = slice_config(profile);
+    let fmt = RasterFormat::from_extension(&profile.printer.format).context("Format")?;
+    let ext = out.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    if ext != profile.printer.format {
+        bail!("Ausgabedatei muss .{} heißen (Profil-Format)", profile.printer.format);
+    }
+    let res = profile.printer.resolution_px;
+    let vol = profile.printer.build_volume_mm;
+    let sx = res[0] as f32 / vol[0];
+    let sy = res[1] as f32 / vol[1];
+
+    let mut warnings = Vec::new();
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    let mut models = Vec::new();
+    for m in meshes {
+        if m.faces.is_empty() {
+            continue;
+        }
+        let b = m.bounds();
+        for k in 0..3 {
+            lo[k] = lo[k].min(b.min[k]);
+            hi[k] = hi[k].max(b.max[k]);
+        }
+        let verts: Vec<Vector3<f32>> = m
+            .vertices
+            .iter()
+            .map(|v| {
+                Vector3::new(
+                    (v.x + offset_mm[0]) * sx + res[0] as f32 * 0.5,
+                    (v.y + offset_mm[1]) * sy + res[1] as f32 * 0.5,
+                    v.z,
+                )
+            })
+            .collect();
+        let mesh = MsMesh::new(verts, m.faces.clone());
+        let bounds = Bounds3D::from_mesh(&mesh);
+        models.push(SlicerModel { mesh, bounds, exposure: 255 });
+    }
+    if models.is_empty() {
+        bail!("Nichts zu slicen");
+    }
+    if lo[2] < -1e-3 {
+        bail!("Geometrie unter der Plattform (z_min = {:.3} mm)", lo[2]);
+    }
+    for k in 0..2 {
+        let half = vol[k] * 0.5;
+        if lo[k] + offset_mm[k] < -half || hi[k] + offset_mm[k] > half {
+            bail!(
+                "Teil ragt in {} über die Plattform hinaus ({:.1}…{:.1} mm, erlaubt ±{:.1})",
+                ["X", "Y"][k],
+                lo[k] + offset_mm[k],
+                hi[k] + offset_mm[k],
+                half
+            );
+        }
+    }
+    if hi[2] > vol[2] {
+        bail!("Teil ist {:.1} mm hoch, Bauraum {:.0} mm", hi[2], vol[2]);
+    }
+    if lo[2] > 0.5 {
+        warnings.push(format!("Tiefster Punkt {:.2} mm über der Plattform – haftet nicht (Raft fehlt?)", lo[2]));
+    }
+
+    let slicer = Slicer::new(cfg.clone(), models);
+    let layers = slicer.slice_raster();
+    let n_layers = layers.len() as u32;
+    let px_area = (vol[0] / res[0] as f32) * (vol[1] / res[1] as f32);
+    let max_area = layers.iter().map(|l| l.area).max().unwrap_or(0) as f32 * px_area;
+    let voxels: u64 = layers.iter().map(|l| l.area).sum();
+    let resin_ml = voxels as f32 * px_area * profile.exposure.layer_height_mm / 1000.0;
+    let print_time = cfg.print_time(n_layers);
+
+    let mut file = export_raster(&Progress::new(), &cfg, layers, voxels, fmt);
+    if let Some(p) = preview {
+        file.set_preview(p);
+    }
+    let mut ser = DynamicSerializer::new();
+    file.serialize(&mut ser, &Progress::new());
+    let bytes = ser.into_inner();
+    std::fs::write(out, &bytes).with_context(|| format!("Schreiben {}", out.display()))?;
+
+    let verified = verify(out, &profile.printer.format)?;
+    if verified.decoded_layers as u32 != n_layers {
+        bail!("Rücklesen: {} statt {} Schichten", verified.decoded_layers, n_layers);
+    }
+    if let Some(k) = verified.first_empty_layer {
+        warnings.push(format!("Leere Schicht {k} im Stapel – Teil würde zerfallen"));
+    }
+
+    Ok(SliceReport {
+        output: out.display().to_string(),
+        format: profile.printer.format.clone(),
+        printer: profile.printer.name.clone(),
+        layers: n_layers,
+        layer_height_mm: profile.exposure.layer_height_mm,
+        height_mm: hi[2],
+        print_time_min: print_time.get::<mslicer_common::units::Second>() / 60.0,
+        file_size_bytes: bytes.len() as u64,
+        resin_ml,
+        max_layer_area_mm2: max_area,
+        footprint_mm: [hi[0] - lo[0], hi[1] - lo[1]],
+        verified,
+        warnings,
+    })
+}
+
+/// Liest die geschriebene Datei mit dem goo-Decoder neu ein.
+pub fn verify(path: &Path, format: &str) -> Result<Verification> {
+    if format != "goo" {
+        return Ok(Verification { decoded: false, decoded_layers: 0, resolution: [0, 0], nonempty_layers: 0, first_empty_layer: None });
+    }
+    let raw = std::fs::read(path)?;
+    let mut des = SliceDeserializer::new(&raw);
+    let goo = mslicer_goo::File::deserialize(&mut des)?;
+    let layers = goo.layers(&Progress::new());
+    let nonempty: Vec<bool> = layers.iter().map(|l| l.area > 0).collect();
+    let last = nonempty.iter().rposition(|&x| x);
+    let first_empty = last.and_then(|last| nonempty[..=last].iter().position(|&x| !x));
+    Ok(Verification {
+        decoded: true,
+        decoded_layers: layers.len(),
+        resolution: [goo.header.x_resolution as u32, goo.header.y_resolution as u32],
+        nonempty_layers: nonempty.iter().filter(|&&x| x).count(),
+        first_empty_layer: first_empty,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slice_cube_to_goo_and_read_back() {
+        let p = Profile::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../../profiles/elegoo-saturn-4-ultra-16k.toml")).unwrap();
+        let (m, _) = testmodels::cube().oriented([0.0; 3]);
+        let out = std::env::temp_dir().join("slice_bridge_cube.goo");
+        let r = slice(&[&m], &p, [0.0, 0.0], &out, None).unwrap();
+        assert_eq!(r.layers, 400);
+        assert!(r.verified.decoded && r.verified.nonempty_layers == 400, "{:?}", r.verified);
+        assert_eq!(r.verified.resolution, [15120, 6230]);
+        assert!((r.max_layer_area_mm2 - 400.0).abs() < 2.0, "{}", r.max_layer_area_mm2);
+        assert!((r.resin_ml - 8.0).abs() < 0.1, "{}", r.resin_ml);
+        assert!(slice(&[&m], &p, [100.0, 0.0], &out, None).is_err(), "außerhalb der Plattform");
+    }
+}

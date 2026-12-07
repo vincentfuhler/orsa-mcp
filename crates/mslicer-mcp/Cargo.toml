@@ -1,0 +1,26 @@
+[package]
+name = "mslicer-mcp"
+description = "Lokaler MCP-Server (stdio) für Claude Code: Analyse, Orientierung, Stützen, Rendern, Slicen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+analyze.workspace = true
+anyhow.workspace = true
+meshkit.workspace = true
+orient.workspace = true
+profile.workspace = true
+render.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slice-bridge.workspace = true
+supportgen.workspace = true
+base64 = "0.22"
+rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std"] }
+
+[dev-dependencies]
+testmodels.workspace = true

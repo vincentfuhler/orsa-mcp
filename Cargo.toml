@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# Entschieden 2026-12-07: alles GPL-3.0-only (wie mslicer), siehe ARCHITECTURE.md §Lizenz.
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+meshkit = { path = "crates/meshkit" }
+testmodels = { path = "crates/testmodels" }
+analyze = { path = "crates/analyze" }
+orient = { path = "crates/orient" }
+supportgen = { path = "crates/supportgen" }
+render = { path = "crates/render" }
+profile = { path = "crates/profile" }
+slice-bridge = { path = "crates/slice-bridge" }
+
+anyhow = "1"
+nalgebra = { version = "0.34.1", features = ["serde-serialize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+toml = "0.9"
+# exakt wie in mslicer gepinnt, damit RgbaImage typgleich ist (set_preview)
+image = { version = "=0.25.6", default-features = false, features = ["png"] }
+rayon = "1.11"
+
+# mslicer (GPL-3.0-only) – nur öffentliche API, auf Commit gepinnt.
+mslicer-slicer = { package = "slicer", git = "https://github.com/connorslade/mslicer", rev = "7378f5868e17dfc0d5c5e6c6be4fe4d7c7b0a645" }
+mslicer-common = { package = "common", git = "https://github.com/connorslade/mslicer", rev = "7378f5868e17dfc0d5c5e6c6be4fe4d7c7b0a645" }
+mslicer-goo = { package = "goo_format", git = "https://github.com/connorslade/mslicer", rev = "7378f5868e17dfc0d5c5e6c6be4fe4d7c7b0a645" }
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+[profile.test]
+opt-level = 2
