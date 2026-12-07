@@ -47,7 +47,7 @@ und startet sie mit `--live`. Manuell: `~/code/mslicer/upstream/target/release/m
 ## 4. MCP-Server in Claude Code registrieren
 Für alle Projekte (User-Scope), Live-Ansicht automatisch an:
 ```bash
-claude mcp add --scope user -e MSLICER_LIVE=1 mslicer-ai -- "$HOME/code/mslicer/mslicer-ai/target/release/mslicer-mcp"
+claude mcp add --scope user mslicer-ai -e MSLICER_LIVE=1 -- "$HOME/code/mslicer/mslicer-ai/target/release/mslicer-mcp"
 ```
 Claude Desktop (Chat): in `~/Library/Application Support/Claude/claude_desktop_config.json` unter `mcpServers`
 denselben Befehl mit `"env": {"MSLICER_LIVE": "1"}` eintragen, danach Claude Desktop neu starten.
