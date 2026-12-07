@@ -36,7 +36,8 @@ STL ─► meshkit ─► orient ──(Rotation)──► analyze ─► suppor
 3. Die Druckdatei entsteht trotzdem ausschließlich über mslicer → keine zweite Wahrheit beim eigentlichen Druck.
 
 ### Fork: nur für die GUI-Live-Ansicht (entschieden 2026-12-07)
-Branch **`mslicer-ai-live`** im mslicer-Checkout (`../upstream`). Grund: Der Nutzer soll live sehen, was Claude tut
+Branch **`mslicer-ai-live`** im mslicer-Checkout (`../upstream`), privat gespiegelt nach
+`<privates-Remote>/mslicer.git` (Remote `fork`; `main` dort = unveränderter Upstream-Stand, lokal folgt `main` weiter `origin` = GitHub). Grund: Der Nutzer soll live sehen, was Claude tut
 (wie bei SolidCraft). Die mslicer-GUI hat keine Schnittstelle für Updates von außen – sie lädt Dateien nur beim Start
 oder per Dialog. Der Fork ist bewusst klein (neues Modul `mslicer/src/system/live.rs`, ~18 Zeilen in bestehenden Dateien):
 - `mslicer --live` lauscht auf `127.0.0.1:47830` (`MSLICER_LIVE_PORT`), JSON pro Zeile: `scene` (STL-Pfade im

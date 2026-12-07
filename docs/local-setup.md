@@ -38,9 +38,15 @@ cd ~/code/mslicer/upstream && cargo build -r -p mslicer -p slicer -p goo_format
 ```
 
 ## 3. mslicer-GUI mit Live-Ansicht (Fork) bauen
+Fork (privat): `<privates-Remote>/mslicer.git`, Branch `mslicer-ai-live`. Auf einem neuen Rechner:
+```bash
+git clone -b mslicer-ai-live <privates-Remote>/mslicer.git ~/code/mslicer/upstream
+```
+Bauen:
 ```bash
 cd ~/code/mslicer/upstream && git checkout mslicer-ai-live && cargo build -r -p mslicer
 ```
+Upstream-Updates übernehmen: `git fetch origin && git rebase origin/main` auf `mslicer-ai-live`, danach `git push --force-with-lease fork mslicer-ai-live`.
 Der MCP-Server findet die GUI automatisch unter `../upstream/target/release/mslicer` (sonst `MSLICER_GUI` setzen)
 und startet sie mit `--live`. Manuell: `~/code/mslicer/upstream/target/release/mslicer --live`.
 
