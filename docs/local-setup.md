@@ -74,6 +74,15 @@ In Claude Code danach `/mcp` → `mslicer-ai` sollte „connected“ mit 8 Tools
 
 Nach jedem `cargo build -r` ist die neue Version aktiv, sobald Claude Code den Server neu startet (`/mcp` → reconnect oder neue Sitzung).
 
+## Harzprofile von Elegoo importieren
+Liest die Herstellerwerte aus deiner lokal installierten **ELEGOO SatelLite** und legt sie als Harzprofile
+in `~/Library/Application Support/mslicer/resins/` an (keine Elegoo-Daten im Repo):
+```bash
+~/code/mslicer/mslicer-ai/target/release/mslicer-mcp --import-elegoo-resins
+```
+Optional mit anderem Drucker, z. B. `--import-elegoo-resins "ELEGOO Saturn 4 Ultra"`. Danach in mslicer
+unter Slicen › Harz „Neu laden“. Die Profile gelten als *nicht kalibriert*; Hubwerte siehe Herkunft im Profil.
+
 ## 5. Erster Lauf
 In Claude Code, im Verzeichnis `mslicer-ai` (damit `CLAUDE.md` greift):
 

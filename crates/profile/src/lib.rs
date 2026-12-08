@@ -1,6 +1,8 @@
 //! Profile als TOML. Jede Sektion hat ein Pflichtfeld `source` (Herkunft der Werte).
 //! Pixelgröße wird aus Panel-Auflösung und Bauraum **berechnet**, nicht eingetragen.
 
+pub mod elegoo;
+
 use anyhow::{Context, Result, bail};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

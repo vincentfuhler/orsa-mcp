@@ -334,8 +334,30 @@ live im mslicer-Fenster, inkl. Protokoll unten rechts.")]
 )]
 impl ServerHandler for Server {}
 
+fn satellite_version() -> Option<String> {
+    let out = std::process::Command::new("defaults")
+        .args(["read", "/Applications/ELEGOO SatelLite.app/Contents/Info.plist", "CFBundleShortVersionString"])
+        .output()
+        .ok()?;
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!v.is_empty()).then_some(v)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--import-elegoo-resins") {
+        let printer = args.get(i + 1).cloned().unwrap_or_else(|| "ELEGOO Saturn 4 Ultra 16K".into());
+        let dir = profile::mslicer_config_dir().ok_or_else(|| anyhow::anyhow!("mslicer-Konfigurationsordner unbekannt"))?;
+        let report = profile::elegoo::import(
+            std::path::Path::new(profile::elegoo::DEFAULT_SATELLITE),
+            &printer,
+            &dir.join("resins"),
+            satellite_version().as_deref(),
+        )?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--version") {
         println!("mslicer-mcp {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
