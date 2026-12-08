@@ -42,10 +42,11 @@ Fork (privat): `<privates-Remote>/mslicer.git`, Branch `mslicer-ai-live`. Auf ei
 ```bash
 git clone -b mslicer-ai-live <privates-Remote>/mslicer.git ~/code/mslicer/upstream
 ```
-Bauen:
+Bauen als macOS-App (`target/release/mslicer-ai.app`, eigene Bundle-ID `de.heptacom.mslicer-ai`, Oberfläche auf Deutsch):
 ```bash
-cd ~/code/mslicer/upstream && git checkout mslicer-ai-live && cargo build -r -p mslicer
+cd ~/code/mslicer/upstream && git checkout mslicer-ai-live && ./scripts/bundle_macos_ai.sh
 ```
+Sprache umstellen: Arbeitsbereich › Oberfläche › Sprache (Deutsch/English).
 Upstream-Updates übernehmen: `git fetch origin && git rebase origin/main` auf `mslicer-ai-live`, danach `git push --force-with-lease fork mslicer-ai-live`.
 Der MCP-Server findet die GUI automatisch unter `../upstream/target/release/mslicer` (sonst `MSLICER_GUI` setzen)
 und startet sie mit `--live`. Manuell: `~/code/mslicer/upstream/target/release/mslicer --live`.
