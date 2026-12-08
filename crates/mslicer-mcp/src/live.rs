@@ -242,11 +242,14 @@ impl Drop for LiveLink {
     }
 }
 
-/// `<repo>/target/release/mslicer-mcp` → `<repo>/../upstream/target/release/mslicer`
+/// `<repo>/target/release/mslicer-mcp` → `<repo>/../upstream/target/release/…`;
+/// bevorzugt das App-Bundle (`scripts/bundle_macos_ai.sh`), sonst das nackte Binary.
 fn default_gui() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let repo = exe.parent()?.parent()?.parent()?;
-    Some(repo.parent()?.join("upstream/target/release/mslicer"))
+    let rel = repo.parent()?.join("upstream/target/release");
+    let bundle = rel.join("mslicer-ai.app/Contents/MacOS/mslicer");
+    Some(if bundle.exists() { bundle } else { rel.join("mslicer") })
 }
 
 #[cfg(test)]
