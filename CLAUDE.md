@@ -17,7 +17,7 @@ Du bist der **Pilot**: wählst Orientierung und Parameter, liest Analyse und Ren
 4. `generate_supports(params)` – Report lesen.
 5. `render(views=[iso, front, bottom])` – visuell prüfen: Stützen grün, Überhänge orange, Sichtflächen blau, Inseln rot.
 6. `edit_supports(ops)` – nur nötige Korrekturen; danach erneut rendern.
-7. `slice(profile="elegoo-saturn-4-ultra-16k", out=".../x.goo")` – Report prüfen (`verified.decoded`, keine leeren Schichten).
+7. `slice(out=".../x.goo")` – ohne `profile` gilt die **Auswahl in mslicer** (Drucker + Harzprofil, dieselben Werte, die der Nutzer sieht). Warnungen im Report lesen (unkalibriertes Harz, Projektwerte weichen vom Profil ab) und weitergeben. Report prüfen (`verified.decoded`, keine leeren Schichten). Ist kein Harz gewählt, den Nutzer bitten, es unter Slicen › Harz zu wählen – nicht auf ein eingebautes Profil ausweichen, ohne zu fragen.
 
 ## Kennzahlen-Schwellen (Startwerte – mit echten Drucken kalibrieren)
 | Kennzahl | OK | Handeln | Abbruch / Nutzer fragen |
@@ -44,6 +44,8 @@ Bericht dann: was geprüft, welche Kennzahl blockiert, 1–2 konkrete Optionen m
 ## Konventionen
 - Koordinaten in mm, **Analyse-Rahmen**: rotiertes Modell, XY zentriert, tiefster Punkt z = 0. Insel-`anchor_mm` und Stützen-`contact` sind direkt in `edit_supports` verwendbar.
 - Rotation Euler-Grad `[x, y, z]`, R = Rz·Ry·Rx (wie mslicer).
+- Profile: Harzprofile liegen als TOML in `~/Library/Application Support/mslicer/resins/` (gemeinsam mit der App). Claude ändert Profile nur auf ausdrückliche Bitte.
+- Assistent kann in mslicer unter Werkzeuge › Assistent ausgeschaltet sein: dann lehnt der Live-Kanal ab (`live_view status` zeigt es) – nicht umgehen.
 - Fehler fachlicher Art kommen als Tool-Ergebnis mit `isError` – lesen, korrigieren, nicht blind wiederholen.
 
 ## Entwicklung in diesem Repo

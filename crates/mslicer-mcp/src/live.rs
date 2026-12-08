@@ -76,6 +76,7 @@ impl LiveLink {
         Self::new(enabled, port, gui)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_platform(&mut self, resolution_px: [u32; 2], size_mm: [f32; 3]) {
         self.platform = Some((resolution_px, size_mm));
     }

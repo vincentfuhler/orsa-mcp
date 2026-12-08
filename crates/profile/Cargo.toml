@@ -11,3 +11,4 @@ anyhow.workspace = true
 serde.workspace = true
 schemars.workspace = true
 toml.workspace = true
+dirs = "6"

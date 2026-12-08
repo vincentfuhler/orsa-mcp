@@ -1,0 +1,19 @@
+# Harzprofil (mslicer-ai). Wird von mslicer und vom mslicer-ai MCP-Server gelesen.
+name = "Platzhalter (unkalibriert)"
+source = "Konservative Startwerte, nicht kalibriert – vor dem ersten Druck einen Belichtungstest machen"
+calibrated = false
+density_g_ml = 1.1
+price_per_l = 0.0
+layer_height_mm = 0.05
+bottom_layers = 4
+transition_layers = 6
+exposure_s = 2.5
+bottom_exposure_s = 30.0
+exposure_delay_s = 1.0
+pwm_percent = 100.0
+lift_distance_mm = 5.0
+lift_speed_mm_min = 65.0
+retract_speed_mm_min = 150.0
+bottom_lift_distance_mm = 5.0
+bottom_lift_speed_mm_min = 65.0
+bottom_retract_speed_mm_min = 150.0

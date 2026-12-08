@@ -105,8 +105,9 @@ struct RenderArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct SliceArgs {
-    /// Eingebauter Profilname (elegoo-saturn-4-ultra-16k) oder Pfad zu einer Profil-TOML.
-    profile: String,
+    /// "mslicer" (Standard): aktuelle Auswahl in der mslicer-GUI (Drucker + Harzprofil) – dieselben
+    /// Werte, die der Nutzer sieht. Alternativ eingebauter Name (elegoo-saturn-4-ultra-16k) oder Pfad.
+    profile: Option<String>,
     /// Ausgabedatei, Endung muss zum Profilformat passen (.goo).
     out: String,
     /// Verschiebung auf der Plattform in mm [x, y] (Standard: Mitte).
@@ -131,10 +132,8 @@ fn json<T: serde::Serialize>(r: Result<T, McpError>) -> Result<CallToolResult, M
 
 impl Server {
     fn new() -> Self {
-        let mut live = LiveLink::from_env();
-        if let Ok(p) = session::load_profile("elegoo-saturn-4-ultra-16k") {
-            live.set_platform(p.printer.resolution_px, p.printer.build_volume_mm);
-        }
+        // Drucker kommt ausschließlich aus der Auswahl in mslicer – der Live-Kanal setzt ihn nicht.
+        let live = LiveLink::from_env();
         Self { state: Arc::new(Mutex::new(State { s: Session::default(), live })), tool_router: Self::tool_router() }
     }
 
@@ -285,7 +284,7 @@ magenta, Stützen/Raft grün, Inseln rote Punkte, Plattformgitter 5 mm).")]
 Verweigert, solange ungestützte Inseln existieren.")]
     async fn slice(&self, Parameters(a): Parameters<SliceArgs>) -> Result<CallToolResult, McpError> {
         json(
-            self.with("slice", move |s| s.slice(&a.profile, &a.out, a.offset_mm), |_, r| Push {
+            self.with("slice", move |s| s.slice(a.profile.as_deref().unwrap_or("mslicer"), &a.out, a.offset_mm), |_, r| Push {
                 status: format!("{} Schichten, {:.0} min, {:.1} ml → {}", r.layers, r.print_time_min, r.resin_ml, r.output),
                 scene: false,
                 sliced: Some(r.output.clone().into()),

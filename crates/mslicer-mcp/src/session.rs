@@ -185,7 +185,7 @@ impl Session {
     }
 
     pub fn slice(&self, profile: &str, out: &str, offset_mm: Option<[f32; 2]>) -> Result<SliceReport> {
-        let prof = load_profile(profile)?;
+        let (prof, notes) = load_profile_with_notes(profile)?;
         let model = self.mesh()?;
         let (oriented, _) = model.oriented(self.rotation);
         let out = PathBuf::from(out);
@@ -218,6 +218,7 @@ impl Session {
         if self.supports.is_none() {
             rep.warnings.push("Ohne Stützen gesliced: Modell steht direkt auf der Plattform".into());
         }
+        rep.warnings.extend(notes);
         if prof.exposure.source.to_lowercase().contains("platzhalter") {
             rep.warnings.push("Belichtungswerte sind Platzhalter – vor echtem Druck für das Harz kalibrieren".into());
         }
@@ -282,6 +283,15 @@ impl Session {
     }
 }
 
+/// `mslicer` (Standard) = aktuelle Auswahl in der mslicer-GUI (Drucker + Harzprofil).
+pub fn load_profile_with_notes(name_or_path: &str) -> Result<(Profile, Vec<String>)> {
+    if name_or_path == "mslicer" {
+        let dir = profile::mslicer_config_dir().ok_or_else(|| anyhow!("mslicer-Konfigurationsordner unbekannt"))?;
+        return profile::from_mslicer_selection(&dir);
+    }
+    Ok((load_profile(name_or_path)?, Vec::new()))
+}
+
 pub fn load_profile(name_or_path: &str) -> Result<Profile> {
     if let Some((_, s)) = BUILTIN_PROFILES.iter().find(|(n, _)| *n == name_or_path) {
         return Profile::from_toml(s);
@@ -291,7 +301,7 @@ pub fn load_profile(name_or_path: &str) -> Result<Profile> {
     }
     bail!(
         "Profil '{name_or_path}' unbekannt. Eingebaut: {}",
-        BUILTIN_PROFILES.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
+        std::iter::once("mslicer").chain(BUILTIN_PROFILES.iter().map(|(n, _)| *n)).collect::<Vec<_>>().join(", ")
     )
 }
 
