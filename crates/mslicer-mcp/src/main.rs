@@ -1,6 +1,7 @@
 //! Lokaler MCP-Server (stdio) für den mslicer-ai-Workflow.
 //! stdout gehört dem Protokoll – Logs nur nach stderr.
 
+mod cards;
 mod live;
 mod session;
 
@@ -36,14 +37,20 @@ struct Push {
     status: String,
     scene: bool,
     sliced: Option<std::path::PathBuf>,
+    /// Ergebnis-Karten (Netz, Lagevorschläge, Halt) neu senden.
+    cards: bool,
 }
 
 impl Push {
     fn status(text: impl Into<String>) -> Self {
-        Self { status: text.into(), scene: false, sliced: None }
+        Self { status: text.into(), scene: false, sliced: None, cards: false }
     }
     fn scene(text: impl Into<String>) -> Self {
-        Self { status: text.into(), scene: true, sliced: None }
+        Self { status: text.into(), scene: true, sliced: None, cards: true }
+    }
+    fn with_cards(mut self) -> Self {
+        self.cards = true;
+        self
     }
 }
 
@@ -157,6 +164,11 @@ impl Server {
                             live.scene(&title, &objs);
                         }
                     }
+                    if p.cards {
+                        live.card("model", cards::model(s));
+                        live.card("orient", cards::orient(s));
+                        live.card("supports", cards::supports(s));
+                    }
                     if let Some(path) = &p.sliced {
                         live.sliced(path);
                     }
@@ -214,7 +226,7 @@ geschlossene Hohlräume, Querschnitt/Abzugsfläche je Schicht, Narben auf Sichtf
                     .take(3)
                     .map(|o| format!("#{} [{:.0}, {:.0}, {:.0}]° Score {:.2}", o.rank, o.rotation_deg[0], o.rotation_deg[1], o.rotation_deg[2], o.score))
                     .collect();
-                Push::status(format!("{} Vorschläge – {}", v.len(), top.join(" · ")))
+                Push::status(format!("{} Vorschläge – {}", v.len(), top.join(" · "))).with_cards()
             })
             .await,
         )
@@ -288,6 +300,7 @@ Verweigert, solange ungestützte Inseln existieren.")]
                 status: format!("{} Schichten, {:.0} min, {:.1} ml → {}", r.layers, r.print_time_min, r.resin_ml, r.output),
                 scene: false,
                 sliced: Some(r.output.clone().into()),
+                cards: false,
             })
             .await,
         )
@@ -309,6 +322,9 @@ live im mslicer-Fenster, inkl. Protokoll unten rechts.")]
                     if let Some((title, objs)) = s.live_scene() {
                         live.scene(&title, &objs);
                     }
+                    live.card("model", cards::model(s));
+                    live.card("orient", cards::orient(s));
+                    live.card("supports", cards::supports(s));
                 }
                 "close" => {
                     live.status_line("Live-Ansicht beendet");

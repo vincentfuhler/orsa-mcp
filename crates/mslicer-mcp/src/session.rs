@@ -26,6 +26,9 @@ pub struct Session {
     pub analysis: Option<Analysis>,
     pub supports: Option<SupportSet>,
     pub support_report: Option<SupportReport>,
+    /// Für die Ergebnis-Karten in mslicer (Netz, Lagevorschläge).
+    pub mesh_info: Option<MeshInfo>,
+    pub suggestions: Option<Vec<Scored>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -93,7 +96,7 @@ impl Session {
             topology: topo,
             warnings: w,
         };
-        *self = Session { path: Some(path.into()), mesh: Some(m), cosmetic: cosmetic.unwrap_or_default(), ..Default::default() };
+        *self = Session { path: Some(path.into()), mesh: Some(m), cosmetic: cosmetic.unwrap_or_default(), mesh_info: Some(info.clone()), ..Default::default() };
         Ok(info)
     }
 
@@ -119,7 +122,9 @@ impl Session {
         } else {
             self.cosmetic = c.cosmetic.clone();
         }
-        Ok(orient::suggest(self.mesh()?, n.clamp(1, 20), &c))
+        let v = orient::suggest(self.mesh()?, n.clamp(1, 20), &c);
+        self.suggestions = Some(v.clone());
+        Ok(v)
     }
 
     pub fn generate_supports(&mut self, rot: Option<[f32; 3]>, params: Option<SupportParams>) -> Result<SupportReport> {

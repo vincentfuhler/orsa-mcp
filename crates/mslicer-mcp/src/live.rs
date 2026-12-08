@@ -228,6 +228,18 @@ impl LiveLink {
         r
     }
 
+    /// Ergebnis-Karte für einen Reiter (`None` leert sie). Ältere GUIs ohne `card` antworten mit
+    /// einem Fehler – der landet nur in `last_error`.
+    pub fn card(&mut self, tab: &str, card: Option<Value>) {
+        if !self.enabled {
+            return;
+        }
+        let mut cmd = card.unwrap_or_else(|| json!({"tab": tab, "title": "", "blocks": []}));
+        cmd["cmd"] = json!("card");
+        let r = self.send(cmd);
+        self.soft(r);
+    }
+
     pub fn sliced(&mut self, path: &Path) {
         if !self.enabled {
             return;
