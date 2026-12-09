@@ -5,6 +5,13 @@
 //! - `MSLICER_LIVE=1`      Live-Ansicht automatisch beim ersten Schritt öffnen (GUI ggf. starten)
 //! - `MSLICER_LIVE_PORT`   Port (Standard 47830)
 //! - `MSLICER_GUI`         Pfad zur mslicer-GUI (Standard: ../upstream/target/release/mslicer neben diesem Repo)
+//! - `MSLICER_LIVE_CLIENT` Kennung gegenüber mslicer (Standard „mslicer-ai (PID n)“)
+//!
+//! Nach jedem (Neu-)Verbinden geht `{"cmd":"hello","client":…,"pid":…}` an die GUI. Sie lässt nur
+//! eine Sitzung schreiben; ist eine andere verbunden, antwortet sie
+//! `err mslicer ist mit einer anderen Sitzung verbunden: <Besitzer>`. Dann pausiert die
+//! Live-Ansicht dieser Sitzung (keine Wiederholungen), bis `live_view open` erneut versucht wird
+//! oder `BLOCKED_RETRY` verstrichen ist.
 //!
 //! Fehler der Live-Ansicht brechen nie ein Tool ab – sie landen in `last_error`.
 
@@ -22,6 +29,11 @@ use std::{
 };
 
 pub const DEFAULT_PORT: u16 = 47830;
+
+/// Erkennungsmerkmal der Ablehnung durch mslicer (eine andere Sitzung schreibt).
+const BUSY_MARKER: &str = "anderen Sitzung";
+/// Wie lange eine abgelehnte Sitzung keine Befehle mehr schickt.
+const BLOCKED_RETRY: Duration = Duration::from_secs(60);
 
 pub struct SceneObject {
     pub name: String,
@@ -51,6 +63,10 @@ pub struct LiveLink {
     child: Option<Child>,
     last_error: Option<String>,
     platform: Option<([u32; 2], [f32; 3])>,
+    /// Kennung für `hello`
+    client: String,
+    /// Von mslicer abgelehnt (andere Sitzung verbunden): Meldung und Zeitpunkt
+    blocked: Option<(String, Instant)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -65,7 +81,10 @@ pub struct LiveStatus {
 
 impl LiveLink {
     pub fn new(enabled: bool, port: u16, gui: Option<PathBuf>) -> Self {
-        let dir = std::env::temp_dir().join(format!("mslicer-ai-live-{}", std::process::id()));
+        // je Instanz eigenes Verzeichnis (Drop räumt es ab; Tests laufen parallel)
+        static INSTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mslicer-ai-live-{}-{n}", std::process::id()));
         Self {
             enabled,
             port,
@@ -77,6 +96,8 @@ impl LiveLink {
             child: None,
             last_error: None,
             platform: None,
+            client: client_id(),
+            blocked: None,
         }
     }
 
@@ -106,7 +127,14 @@ impl LiveLink {
     /// Aktivieren und verbinden (startet die GUI, falls nötig und möglich).
     pub fn open(&mut self) -> Result<()> {
         self.enabled = true;
-        self.ensure()
+        if self.blocked.take().is_some() {
+            self.conn = None; // ausdrücklicher Versuch: neu verbinden und per hello erneut fragen
+        }
+        let r = self.ensure();
+        if let Err(e) = &r {
+            self.last_error = Some(format!("{e:#}"));
+        }
+        r
     }
 
     pub fn close(&mut self) {
@@ -132,11 +160,34 @@ impl LiveLink {
         }
     }
 
+    /// Verbinden und `hello` schicken. Ältere GUIs ohne `hello` antworten mit einem Fehler –
+    /// der wird ignoriert; nur die Ablehnung (andere Sitzung) zählt.
+    fn connect_hello(&mut self) -> Result<bool> {
+        if !self.try_connect() {
+            return Ok(false);
+        }
+        let hello = json!({"cmd": "hello", "client": self.client, "pid": std::process::id()});
+        match self.exchange(&hello) {
+            Ok(()) => Ok(true),
+            Err(e) if is_busy(&e) => Err(e),
+            Err(e) if e.downcast_ref::<Rejected>().is_some() => Ok(true), // alte GUI
+            Err(e) => {
+                self.conn = None;
+                Err(e)
+            }
+        }
+    }
+
     fn ensure(&mut self) -> Result<()> {
         if !self.enabled {
             bail!("Live-Ansicht ist aus");
         }
-        if self.conn.is_some() || self.try_connect() {
+        if let Some((msg, since)) = &self.blocked {
+            if since.elapsed() < BLOCKED_RETRY {
+                bail!("{msg}");
+            }
+        }
+        if self.conn.is_some() || self.connect_hello()? {
             return Ok(());
         }
         let gui = self.gui.clone().ok_or_else(|| {
@@ -156,7 +207,7 @@ impl LiveLink {
         }
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(20) {
-            if self.try_connect() {
+            if self.connect_hello()? {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(250));
@@ -166,34 +217,53 @@ impl LiveLink {
 
     fn send(&mut self, cmd: Value) -> Result<()> {
         self.ensure()?;
-        let res = (|| -> Result<()> {
-            let (w, r) = self.conn.as_mut().unwrap();
-            writeln!(w, "{cmd}")?;
-            w.flush()?;
-            let mut line = String::new();
-            if r.read_line(&mut line)? == 0 {
-                bail!("Verbindung geschlossen");
-            }
-            let line = line.trim();
-            if line == "ok" {
-                Ok(())
-            } else {
-                bail!("mslicer: {}", line.strip_prefix("err ").unwrap_or(line))
-            }
-        })();
-        if res.is_err() {
-            self.conn = None; // nächster Aufruf verbindet neu
+        let res = self.exchange(&cmd);
+        match &res {
+            Ok(()) => self.blocked = None,
+            // abgelehnt: Verbindung behalten (status geht weiter durch), aber pausieren
+            Err(e) if is_busy(e) => {}
+            Err(_) => self.conn = None, // nächster Aufruf verbindet neu
         }
         res
     }
 
-    /// Fehlertolerant: protokolliert nur.
+    /// Einen Befehl schicken und die Antwort lesen. Eine Ablehnung durch eine andere Sitzung
+    /// setzt `blocked`.
+    fn exchange(&mut self, cmd: &Value) -> Result<()> {
+        let (w, r) = self.conn.as_mut().context("nicht verbunden")?;
+        writeln!(w, "{cmd}")?;
+        w.flush()?;
+        let mut line = String::new();
+        if r.read_line(&mut line)? == 0 {
+            self.conn = None;
+            bail!("Verbindung geschlossen");
+        }
+        let line = line.trim();
+        if line == "ok" {
+            return Ok(());
+        }
+        let text = line.strip_prefix("err ").unwrap_or(line);
+        if text.contains(BUSY_MARKER) {
+            let msg = format!(
+                "{text}. Live-Ansicht dieser Sitzung pausiert – in mslicer übernehmen oder die andere \
+Sitzung beenden, dann live_view open."
+            );
+            self.blocked = Some((msg.clone(), Instant::now()));
+            return Err(Rejected { msg, busy: true }.into());
+        }
+        Err(Rejected { msg: format!("mslicer: {text}"), busy: false }.into())
+    }
+
+    /// Fehlertolerant: protokolliert nur (gleiche Meldung nicht wiederholt).
     fn soft(&mut self, r: Result<()>) {
         match r {
             Ok(()) => self.last_error = None,
             Err(e) => {
-                eprintln!("live: {e:#}");
-                self.last_error = Some(format!("{e:#}"));
+                let msg = format!("{e:#}");
+                if self.last_error.as_deref() != Some(msg.as_str()) {
+                    eprintln!("live: {msg}");
+                }
+                self.last_error = Some(msg);
             }
         }
     }
@@ -277,6 +347,35 @@ impl Drop for LiveLink {
     }
 }
 
+/// Fehlerantwort der GUI (`err …`), im Gegensatz zu Verbindungsfehlern. `busy`: abgelehnt, weil
+/// eine andere Sitzung mit mslicer verbunden ist.
+#[derive(Debug)]
+struct Rejected {
+    msg: String,
+    busy: bool,
+}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+fn is_busy(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Rejected>().is_some_and(|r| r.busy)
+}
+
+/// Kennung gegenüber mslicer: `MSLICER_LIVE_CLIENT` oder „mslicer-ai (PID n)“.
+fn client_id() -> String {
+    std::env::var("MSLICER_LIVE_CLIENT")
+        .ok()
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| format!("mslicer-ai (PID {})", std::process::id()))
+}
+
 /// `<repo>/target/release/mslicer-mcp` → `<repo>/../upstream/target/release/…`;
 /// bevorzugt das App-Bundle (`scripts/bundle_macos_ai.sh`), sonst das nackte Binary.
 fn default_gui() -> Option<PathBuf> {
@@ -295,6 +394,15 @@ mod tests {
 
     /// Fake-GUI: nimmt Befehle an, antwortet `ok`, prüft dass STL-Dateien existieren.
     fn fake_gui() -> (u16, mpsc::Receiver<Value>) {
+        fake_gui_with(|v| {
+            let ok = v["models"].as_array().is_none_or(|ms| {
+                ms.iter().all(|m| Path::new(m["path"].as_str().unwrap()).exists())
+            });
+            if ok { "ok".into() } else { "err missing file".into() }
+        })
+    }
+
+    fn fake_gui_with(reply: impl Fn(&Value) -> String + Send + 'static) -> (u16, mpsc::Receiver<Value>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
@@ -303,10 +411,7 @@ mod tests {
                 let mut w = s.try_clone().unwrap();
                 for line in BufReader::new(s).lines() {
                     let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
-                    let ok = v["models"].as_array().is_none_or(|ms| {
-                        ms.iter().all(|m| Path::new(m["path"].as_str().unwrap()).exists())
-                    });
-                    writeln!(w, "{}", if ok { "ok" } else { "err missing file" }).unwrap();
+                    writeln!(w, "{}", reply(&v)).unwrap();
                     tx.send(v).unwrap();
                 }
             }
@@ -328,6 +433,10 @@ mod tests {
         };
         l.scene("Test", &scene);
         assert!(l.status().last_error.is_none(), "{:?}", l.status());
+        let h = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(h["cmd"], "hello");
+        assert_eq!(h["pid"], std::process::id());
+        assert!(h["client"].as_str().is_some_and(|c| !c.is_empty()));
         let a = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(a["cmd"], "status");
         let b = rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -337,6 +446,46 @@ mod tests {
         assert_eq!(b["models"][0]["role"], "model");
         assert_eq!(b["rotation_deg"], json!([138.0, -33.0, -76.0]));
         assert_eq!(b["supports"], 44);
+    }
+
+    #[test]
+    fn hello_after_reconnect_and_old_gui_tolerated() {
+        // alte GUI ohne hello: Fehler auf hello wird ignoriert; Verbindungsabbruch → neues hello
+        let (port, rx) = fake_gui_with(|v| {
+            if v["cmd"] == "hello" { "err invalid command: unknown variant `hello`".into() } else { "ok".into() }
+        });
+        let mut l = LiveLink::new(true, port, None);
+        l.status_line("a");
+        assert!(l.status().last_error.is_none(), "{:?}", l.status());
+        l.conn = None; // Verbindung verloren
+        l.status_line("b");
+        let cmds: Vec<String> = rx.try_iter().map(|v| v["cmd"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(cmds, ["hello", "status", "hello", "status"]);
+    }
+
+    #[test]
+    fn other_session_blocks_without_retry() {
+        let (port, rx) = fake_gui_with(|v| {
+            if v["cmd"] == "status" {
+                "ok".into()
+            } else {
+                "err mslicer ist mit einer anderen Sitzung verbunden: mslicer-chat".into()
+            }
+        });
+        let mut l = LiveLink::new(true, port, None);
+        let err = l.open().unwrap_err().to_string();
+        assert!(err.contains("anderen Sitzung verbunden: mslicer-chat"), "{err}");
+        assert_eq!(l.status().last_error.as_deref(), Some(err.as_str()));
+        // weitere Schritte schicken nichts mehr, Meldung bleibt dieselbe
+        l.status_line("x");
+        l.card("model", None);
+        assert_eq!(l.status().last_error.as_deref(), Some(err.as_str()));
+        let cmds: Vec<String> = rx.try_iter().map(|v| v["cmd"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(cmds, ["hello"]);
+        // ausdrückliches open fragt erneut (einmal)
+        assert!(l.open().is_err());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(rx.try_iter().count(), 1);
     }
 
     #[test]
