@@ -27,6 +27,17 @@ pub struct SceneObject {
     pub name: String,
     pub mesh: Mesh,
     pub color: [f32; 3],
+    /// `"model"` | `"supports"` (optional, für die Anzeige in der GUI)
+    pub role: Option<&'static str>,
+}
+
+/// Szene für die Live-Ansicht: Objekte plus optionale Angaben aus der Session
+/// (Drehung bereits in die Meshes eingerechnet, nur zur Anzeige).
+#[derive(Default)]
+pub struct LiveScene {
+    pub objects: Vec<SceneObject>,
+    pub rotation_deg: Option<[f32; 3]>,
+    pub supports: Option<usize>,
 }
 
 pub struct LiveLink {
@@ -195,15 +206,16 @@ impl LiveLink {
         self.soft(r);
     }
 
-    pub fn scene(&mut self, title: &str, objects: &[SceneObject]) {
+    pub fn scene(&mut self, title: &str, scene: &LiveScene) {
         if !self.enabled {
             return;
         }
-        let r = self.scene_inner(title, objects);
+        let r = self.scene_inner(title, scene);
         self.soft(r);
     }
 
-    fn scene_inner(&mut self, title: &str, objects: &[SceneObject]) -> Result<()> {
+    fn scene_inner(&mut self, title: &str, scene: &LiveScene) -> Result<()> {
+        let objects = &scene.objects;
         std::fs::create_dir_all(&self.dir)?;
         self.seq += 1;
         let mut files = Vec::new();
@@ -211,10 +223,20 @@ impl LiveLink {
         for (i, o) in objects.iter().enumerate().filter(|(_, o)| !o.mesh.faces.is_empty()) {
             let p = self.dir.join(format!("scene-{:04}-{i}.stl", self.seq));
             meshkit::stl::write_binary(&p, &o.mesh)?;
-            models.push(json!({"name": o.name, "path": p, "color": o.color}));
+            let mut m = json!({"name": o.name, "path": p, "color": o.color});
+            if let Some(role) = o.role {
+                m["role"] = json!(role);
+            }
+            models.push(m);
             files.push(p);
         }
         let mut cmd = json!({"cmd": "scene", "title": title, "models": models});
+        if let Some(r) = scene.rotation_deg {
+            cmd["rotation_deg"] = json!(r);
+        }
+        if let Some(n) = scene.supports {
+            cmd["supports"] = json!(n);
+        }
         if let Some((res, size)) = self.platform {
             cmd["platform"] = json!({"resolution_px": res, "size_mm": size});
         }
@@ -299,7 +321,12 @@ mod tests {
         l.set_platform([15120, 6230], [211.68, 118.37, 220.0]);
         l.status_line("Hallo");
         let cube = meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::repeat(5.0));
-        l.scene("Test", &[SceneObject { name: "Modell".into(), mesh: cube, color: [0.7, 0.7, 0.7] }]);
+        let scene = LiveScene {
+            objects: vec![SceneObject { name: "Modell".into(), mesh: cube, color: [0.7, 0.7, 0.7], role: Some("model") }],
+            rotation_deg: Some([138.0, -33.0, -76.0]),
+            supports: Some(44),
+        };
+        l.scene("Test", &scene);
         assert!(l.status().last_error.is_none(), "{:?}", l.status());
         let a = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(a["cmd"], "status");
@@ -307,6 +334,9 @@ mod tests {
         assert_eq!(b["cmd"], "scene");
         assert_eq!(b["platform"]["resolution_px"], json!([15120, 6230]));
         assert_eq!(b["models"].as_array().unwrap().len(), 1);
+        assert_eq!(b["models"][0]["role"], "model");
+        assert_eq!(b["rotation_deg"], json!([138.0, -33.0, -76.0]));
+        assert_eq!(b["supports"], 44);
     }
 
     #[test]

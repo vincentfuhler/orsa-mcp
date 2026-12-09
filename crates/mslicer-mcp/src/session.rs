@@ -12,7 +12,7 @@ use slice_bridge::SliceReport;
 use std::path::{Path, PathBuf};
 use supportgen::{EditOp, SupportParams, SupportReport, SupportSet};
 
-use crate::live::SceneObject;
+use crate::live::{LiveScene, SceneObject};
 
 pub const BUILTIN_PROFILES: &[(&str, &str)] =
     &[("elegoo-saturn-4-ultra-16k", include_str!("../../../profiles/elegoo-saturn-4-ultra-16k.toml"))];
@@ -233,7 +233,7 @@ impl Session {
 
 impl Session {
     /// Aktuelle Szene im Druck-Rahmen für die Live-Ansicht (mslicer-GUI).
-    pub fn live_scene(&self) -> Option<(String, Vec<SceneObject>)> {
+    pub fn live_scene(&self) -> Option<(String, LiveScene)> {
         let model = self.mesh.as_ref()?;
         let (oriented, _) = model.oriented(self.rotation);
         let name = self
@@ -247,17 +247,28 @@ impl Session {
         let (islands, z_off) = match &self.supports {
             Some(set) => {
                 let (m, s) = supportgen::print_meshes(&oriented, set);
-                objs.push(SceneObject { name: format!("{name} (mslicer-ai)"), mesh: m, color: [0.72, 0.72, 0.78] });
+                objs.push(SceneObject {
+                    name: format!("{name} (mslicer-ai)"),
+                    mesh: m,
+                    color: [0.72, 0.72, 0.78],
+                    role: Some("model"),
+                });
                 objs.push(SceneObject {
                     name: format!("Stützen + Raft ({})", set.supports.len()),
                     mesh: s,
                     color: [0.15, 0.7, 0.3],
+                    role: Some("supports"),
                 });
                 let isl = self.support_report.as_ref().map(|r| r.unsupported_islands.clone()).unwrap_or_default();
                 (isl, set.model_z_offset())
             }
             None => {
-                objs.push(SceneObject { name: format!("{name} (mslicer-ai)"), mesh: oriented, color: [0.72, 0.72, 0.78] });
+                objs.push(SceneObject {
+                    name: format!("{name} (mslicer-ai)"),
+                    mesh: oriented,
+                    color: [0.72, 0.72, 0.78],
+                    role: Some("model"),
+                });
                 let isl = self
                     .analysis
                     .as_ref()
@@ -280,11 +291,17 @@ impl Session {
                 name: format!("Inseln ({}) – Marker, nicht drucken", islands.len()),
                 mesh: markers,
                 color: [0.95, 0.1, 0.1],
+                role: None,
             });
         }
         let sup = self.supports.as_ref().map(|s| format!(" · {} Stützen", s.supports.len())).unwrap_or_default();
         let title = format!("{name} · Rotation [{:.0}, {:.0}, {:.0}]°{sup}", r[0], r[1], r[2]);
-        Some((title, objs))
+        let scene = LiveScene {
+            objects: objs,
+            rotation_deg: Some(r),
+            supports: self.supports.as_ref().map(|s| s.supports.len()),
+        };
+        Some((title, scene))
     }
 }
 
