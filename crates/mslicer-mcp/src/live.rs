@@ -14,6 +14,10 @@
 //! oder `BLOCKED_RETRY` verstrichen ist.
 //!
 //! Fehler der Live-Ansicht brechen nie ein Tool ab – sie landen in `last_error`.
+//!
+//! Anfragen ([`LiveLink::request`]: `list_models`, `export_model`, `list_resins`, `select_resin`,
+//! Rückfragen per `tip`) gehen auch ohne eingeschaltete Live-Ansicht an eine laufende GUI; die
+//! Antwort `ok <json>` liefert die Nutzlast. Sie starten die GUI nicht.
 
 use anyhow::{Context, Result, anyhow, bail};
 use meshkit::Mesh;
@@ -227,9 +231,38 @@ impl LiveLink {
         res
     }
 
+    /// Anfrage an die laufende GUI (auch bei ausgeschalteter Live-Ansicht, ohne sie zu starten):
+    /// Nutzlast von `ok <json>`, `Null` bei bloßem `ok`. Lesen darf auch eine Sitzung, die
+    /// gerade nicht schreiben darf.
+    pub fn request(&mut self, cmd: Value) -> Result<Value> {
+        if self.conn.is_none() {
+            match self.connect_hello() {
+                Ok(true) => {}
+                Ok(false) => bail!(
+                    "mslicer ist nicht erreichbar (Live-Kanal 127.0.0.1:{} antwortet nicht) – läuft mslicer mit eingeschaltetem Assistenten?",
+                    self.port
+                ),
+                Err(e) if is_busy(&e) && self.conn.is_some() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let r = self.exchange_value(&cmd);
+        if let Err(e) = &r
+            && e.downcast_ref::<Rejected>().is_none()
+        {
+            self.conn = None; // Verbindungsfehler: nächster Aufruf verbindet neu
+        }
+        r.map(|v| v.unwrap_or(Value::Null))
+    }
+
     /// Einen Befehl schicken und die Antwort lesen. Eine Ablehnung durch eine andere Sitzung
     /// setzt `blocked`.
     fn exchange(&mut self, cmd: &Value) -> Result<()> {
+        self.exchange_value(cmd).map(|_| ())
+    }
+
+    /// Wie [`Self::exchange`], liefert die Nutzlast von `ok <json>`.
+    fn exchange_value(&mut self, cmd: &Value) -> Result<Option<Value>> {
         let (w, r) = self.conn.as_mut().context("nicht verbunden")?;
         writeln!(w, "{cmd}")?;
         w.flush()?;
@@ -240,7 +273,11 @@ impl LiveLink {
         }
         let line = line.trim();
         if line == "ok" {
-            return Ok(());
+            return Ok(None);
+        }
+        if let Some(payload) = line.strip_prefix("ok ") {
+            let v = serde_json::from_str(payload).with_context(|| format!("Antwort von mslicer unlesbar: {payload}"))?;
+            return Ok(Some(v));
         }
         let text = line.strip_prefix("err ").unwrap_or(line);
         if text.contains(BUSY_MARKER) {
@@ -387,7 +424,7 @@ fn default_gui() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -402,7 +439,7 @@ mod tests {
         })
     }
 
-    fn fake_gui_with(reply: impl Fn(&Value) -> String + Send + 'static) -> (u16, mpsc::Receiver<Value>) {
+    pub(crate) fn fake_gui_with(reply: impl Fn(&Value) -> String + Send + 'static) -> (u16, mpsc::Receiver<Value>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
@@ -486,6 +523,29 @@ mod tests {
         assert!(l.open().is_err());
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(rx.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn request_reads_payload_without_live_view() {
+        let (port, rx) = fake_gui_with(|v| match v["cmd"].as_str().unwrap() {
+            "list_models" => r#"ok {"models":[{"name":"Hook","triangles":12}]}"#.into(),
+            "export_model" => "err Mehrere Modelle geöffnet, keins ausgewählt: „A“, „B“".into(),
+            _ => "ok".into(),
+        });
+        // Live-Ansicht aus: Anfragen gehen trotzdem an die laufende GUI
+        let mut l = LiveLink::new(false, port, None);
+        let v = l.request(json!({"cmd": "list_models"})).unwrap();
+        assert_eq!(v["models"][0]["name"], "Hook");
+        let err = l.request(json!({"cmd": "export_model"})).unwrap_err().to_string();
+        assert!(err.contains("„A“"), "{err}");
+        assert_eq!(l.request(json!({"cmd": "tip", "tab": "slice"})).unwrap(), Value::Null);
+        let cmds: Vec<String> = (0..4)
+            .map(|_| rx.recv_timeout(Duration::from_secs(2)).unwrap()["cmd"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(cmds, ["hello", "list_models", "export_model", "tip"]);
+        // keine GUI: verständlicher Fehler, kein Start
+        let mut l = LiveLink::new(false, 1, None);
+        assert!(l.request(json!({"cmd": "list_models"})).unwrap_err().to_string().contains("nicht erreichbar"));
     }
 
     #[test]

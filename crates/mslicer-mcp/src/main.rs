@@ -16,8 +16,9 @@ use rmcp::{
     schemars, tool, tool_handler, tool_router,
 };
 use serde::Deserialize;
+use serde_json::{Value, json};
 use live::LiveLink;
-use session::{Overlay, Session};
+use session::{MeshInfo, Overlay, Session};
 use std::sync::{Arc, Mutex};
 use supportgen::{EditOp, SupportParams};
 
@@ -69,6 +70,46 @@ struct LoadMeshArgs {
     scale: Option<f32>,
     /// Sichtflächen (Modellkoordinaten) – dort möglichst keine Stützennarben.
     cosmetic: Option<Cosmetic>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct LoadFromMslicerArgs {
+    /// Name des Modells in mslicer (aus `mslicer_models`). Weglassen: das ausgewählte bzw. einzige
+    /// Modell.
+    name: Option<String>,
+    /// Sichtflächen (Modellkoordinaten) – dort möglichst keine Stützennarben.
+    cosmetic: Option<Cosmetic>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct SelectResinArgs {
+    /// Kennung (`id` aus `mslicer_resins`) oder Anzeigename des Harzprofils.
+    name: String,
+}
+
+/// Antwortoption: Text oder Objekt mit Aktion.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+enum ChoiceOption {
+    /// Knopftext, z. B. "Ja" oder "Oben"
+    Text(String),
+    /// Knopf mit Aktion: `select_resin` = Harz-`id` aus `mslicer_resins`; mslicer setzt das Harz
+    /// beim Klick selbst.
+    Detailed { label: String, select_resin: Option<String> },
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct AskChoiceArgs {
+    /// Die Frage, kurz (erscheint fett über den Knöpfen).
+    question: String,
+    /// Optional: ein Satz Erläuterung unter der Frage.
+    details: Option<String>,
+    /// 2–6 Antwortknöpfe, kurze Alltagsbegriffe.
+    options: Vec<ChoiceOption>,
+    /// true: Hinweis, dass der Nutzer auch frei im Chat antworten kann.
+    allow_free_text: Option<bool>,
+    /// Reiter, zu dem die Frage gehört: model, orient, supports, slice (Standard model).
+    tab: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -151,11 +192,21 @@ impl Server {
         f: impl FnOnce(&mut Session) -> anyhow::Result<T> + Send + 'static,
         push: impl FnOnce(&Session, &T) -> Push + Send + 'static,
     ) -> Result<T, McpError> {
+        self.with_live(name, move |s, _| f(s), push).await
+    }
+
+    /// Wie [`Self::with`], `f` darf zusätzlich mit mslicer sprechen (Anfragen über den Live-Kanal).
+    async fn with_live<T: Send + 'static>(
+        &self,
+        name: &'static str,
+        f: impl FnOnce(&mut Session, &mut LiveLink) -> anyhow::Result<T> + Send + 'static,
+        push: impl FnOnce(&Session, &T) -> Push + Send + 'static,
+    ) -> Result<T, McpError> {
         let st = self.state.clone();
         tokio::task::spawn_blocking(move || {
             let mut g = st.lock().map_err(|_| anyhow::anyhow!("Sitzung blockiert (Panic in vorherigem Aufruf)"))?;
             let State { s, live } = &mut *g;
-            match f(s) {
+            match f(s, live) {
                 Ok(v) => {
                     let p = push(s, &v);
                     live.status_line(&format!("{name}: {}", p.status));
@@ -184,20 +235,123 @@ impl Server {
         .map_err(|e| McpError::internal_error(e.to_string(), None))?
         .map_err(err)
     }
+
+    /// Reine Anfrage an mslicer (ohne Sitzung und Statuszeile).
+    async fn ask_mslicer(&self, cmd: Value) -> Result<Value, McpError> {
+        let st = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut g = st.lock().map_err(|_| anyhow::anyhow!("Sitzung blockiert"))?;
+            g.live.request(cmd)
+        })
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?
+        .map_err(err)
+    }
+}
+
+/// Statuszeile nach dem Laden eines Modells.
+fn loaded(i: &MeshInfo) -> Push {
+    let s = i.size_mm;
+    Push::scene(format!("{} Dreiecke, {:.1} × {:.1} × {:.1} mm{}", i.triangles, s[0], s[1], s[2],
+        if i.warnings.is_empty() { String::new() } else { format!(" – {} Warnung(en)", i.warnings.len()) }))
+}
+
+/// `tip`-Befehl für `ask_choice`.
+fn choice_tip(a: AskChoiceArgs) -> anyhow::Result<Value> {
+    let question = a.question.trim();
+    anyhow::ensure!(!question.is_empty(), "question fehlt");
+    anyhow::ensure!((2..=6).contains(&a.options.len()), "2–6 Optionen angeben");
+    let mut options = Vec::new();
+    for o in a.options {
+        let (label, resin) = match o {
+            ChoiceOption::Text(t) => (t, None),
+            ChoiceOption::Detailed { label, select_resin } => (label, select_resin),
+        };
+        let label = label.trim().to_owned();
+        anyhow::ensure!(!label.is_empty(), "leere Option");
+        options.push(match resin.filter(|r| !r.trim().is_empty()) {
+            Some(r) => json!({"label": label, "action": {"select_resin": r}}),
+            None => json!(label),
+        });
+    }
+    let mut text = a.details.unwrap_or_default().trim().to_owned();
+    if a.allow_free_text.unwrap_or(false) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str("Oder einfach im Chat antworten.");
+    }
+    let tab = a.tab.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "model".into());
+    Ok(json!({"cmd": "tip", "tab": tab, "title": question, "kind": "Frage", "text": text, "options": options}))
 }
 
 #[tool_router]
 impl Server {
     #[tool(description = "STL laden (setzt Sitzung zurück). Liefert Maße, Volumen, Wasserdichtheit, Warnungen.")]
     async fn load_mesh(&self, Parameters(a): Parameters<LoadMeshArgs>) -> Result<CallToolResult, McpError> {
+        json(self.with("load_mesh", move |s| s.load_mesh(&a.path, a.scale, a.cosmetic), |_, i| loaded(i)).await)
+    }
+
+    #[tool(description = "Das in mslicer geöffnete Modell laden – ERSTER Schritt, wenn der Nutzer von „dem Modell“, \
+„diesem Teil“ o. Ä. spricht. Nie nach Dateipfaden fragen. Holt das ausgewählte bzw. einzige Modell (sonst `name` \
+aus mslicer_models) mit Lage, Drehung und Skalierung wie in mslicer und lädt es wie load_mesh (setzt die Sitzung \
+zurück). Ergebnis wie load_mesh.")]
+    async fn load_from_mslicer(&self, Parameters(a): Parameters<LoadFromMslicerArgs>) -> Result<CallToolResult, McpError> {
         json(
-            self.with("load_mesh", move |s| s.load_mesh(&a.path, a.scale, a.cosmetic), |_, i| {
-                let s = i.size_mm;
-                Push::scene(format!("{} Dreiecke, {:.1} × {:.1} × {:.1} mm{}", i.triangles, s[0], s[1], s[2],
-                    if i.warnings.is_empty() { String::new() } else { format!(" – {} Warnung(en)", i.warnings.len()) }))
-            })
+            self.with_live(
+                "load_from_mslicer",
+                move |s, live| {
+                    let mut cmd = json!({"cmd": "export_model"});
+                    if let Some(name) = a.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                        cmd["name"] = json!(name);
+                    }
+                    let v = live.request(cmd)?;
+                    let path = v["path"].as_str().ok_or_else(|| anyhow::anyhow!("mslicer lieferte keinen Pfad: {v}"))?;
+                    s.load_mesh(path, None, a.cosmetic)
+                },
+                |_, i| loaded(i),
+            )
             .await,
         )
+    }
+
+    #[tool(description = "Welche Modelle in mslicer geöffnet sind: Name, Dreiecke, ausgewählt, Größe (mm), Herkunft \
+(file, project, unsaved, assistant = eigene Live-Ansicht). Für load_from_mslicer(name), wenn mehrere offen sind.")]
+    async fn mslicer_models(&self) -> Result<CallToolResult, McpError> {
+        json(self.ask_mslicer(json!({"cmd": "list_models"})).await)
+    }
+
+    #[tool(description = "Harzprofile in mslicer (id, Name, Kalibrierstatus, Schichthöhe, Belichtung) und das \
+aktuell gewählte (`selected`, `modified` = Werte weichen vom Profil ab). Vor einer Harz-Rückfrage per ask_choice.")]
+    async fn mslicer_resins(&self) -> Result<CallToolResult, McpError> {
+        json(self.ask_mslicer(json!({"cmd": "list_resins"})).await)
+    }
+
+    #[tool(description = "Harzprofil in mslicer wählen (wie die Auswahl unter Slicen › Harz). NUR nach ausdrücklicher \
+Wahl des Nutzers – sonst ask_choice mit passenden Profilen. Optionen mit select_resin setzt mslicer beim Klick schon \
+selbst; dann nicht erneut aufrufen.")]
+    async fn select_resin(&self, Parameters(a): Parameters<SelectResinArgs>) -> Result<CallToolResult, McpError> {
+        json(self.ask_mslicer(json!({"cmd": "select_resin", "name": a.name})).await)
+    }
+
+    #[tool(description = "Rückfrage mit festen Antworten als Knöpfe in mslicer stellen (statt Text wie „wähle unter …“). \
+Für Harz: Optionen mit select_resin (id aus mslicer_resins) plus \"Wie in mslicer eingestellt\". Richtungen in \
+Alltagsbegriffen (oben, unten, vorne, …). Kehrt sofort zurück: danach den Zug OHNE weiteren Text beenden – die Antwort \
+kommt als nächste Chat-Nachricht.")]
+    async fn ask_choice(&self, Parameters(a): Parameters<AskChoiceArgs>) -> Result<CallToolResult, McpError> {
+        let cmd = match choice_tip(a) {
+            Ok(c) => c,
+            Err(e) => return json::<()>(Err(err(e))),
+        };
+        match self.ask_mslicer(cmd).await {
+            Ok(_) => Ok(CallToolResult::success(vec![ContentBlock::text(
+                "Frage gestellt – warte auf die Antwort des Nutzers im Chat. Zug jetzt ohne weiteren Text beenden.",
+            )])),
+            Err(e) => json::<()>(Err(McpError::invalid_params(
+                format!("{} – Frage stattdessen knapp als Text stellen.", e.message),
+                None,
+            ))),
+        }
     }
 
     #[tool(description = "Druckbarkeitsanalyse für eine Rotation: Inseln, Überhangfläche, Saugnäpfe, Harzfallen, \
@@ -346,7 +500,7 @@ live im mslicer-Fenster, inkl. Protokoll unten rechts.")]
     router = self.tool_router,
     name = "mslicer-ai",
     version = "0.1.0",
-    instructions = "Resin-Slicer-Werkzeuge (mslicer-ai). Ablauf: load_mesh -> suggest_orientations -> analyze(rotation) -> generate_supports -> render (Overlays pruefen) -> edit_supports -> slice. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie mslicer). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
+    instructions = "Resin-Slicer-Werkzeuge (mslicer-ai). Ablauf: load_from_mslicer (Modell aus mslicer; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) -> generate_supports -> render (Overlays pruefen) -> edit_supports -> slice. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie mslicer). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
 )]
 impl ServerHandler for Server {}
 
@@ -382,4 +536,82 @@ async fn main() -> anyhow::Result<()> {
     let service = Server::new().serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: Value) -> AskChoiceArgs {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn choice_tip_options() {
+        let cmd = choice_tip(args(json!({
+            "question": "Welches Harz?",
+            "options": ["Wie in mslicer eingestellt", {"label": "Elegoo Grau", "select_resin": "elegoo-grau"}, {"label": "Andere"}],
+            "allow_free_text": true,
+            "tab": "slice",
+        })))
+        .unwrap();
+        assert_eq!(cmd["cmd"], "tip");
+        assert_eq!(cmd["tab"], "slice");
+        assert_eq!(cmd["title"], "Welches Harz?");
+        assert_eq!(
+            cmd["options"],
+            json!(["Wie in mslicer eingestellt", {"label": "Elegoo Grau", "action": {"select_resin": "elegoo-grau"}}, "Andere"])
+        );
+        assert!(cmd["text"].as_str().unwrap().contains("im Chat"));
+        // zu wenige Optionen, leere Frage
+        assert!(choice_tip(args(json!({"question": "x", "options": ["a"]}))).is_err());
+        assert!(choice_tip(args(json!({"question": " ", "options": ["a", "b"]}))).is_err());
+        let plain = choice_tip(args(json!({"question": "Oben?", "options": ["Ja", "Nein"]}))).unwrap();
+        assert_eq!(plain["tab"], "model");
+        assert_eq!(plain["text"], "");
+    }
+
+    /// load_from_mslicer: export_model über den Live-Kanal, dann wie load_mesh; ask_choice schickt
+    /// einen tip und kehrt sofort zurück.
+    #[tokio::test]
+    async fn load_from_mslicer_and_ask_choice() {
+        let dir = std::env::temp_dir().join(format!("mslicer-mcp-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stl = dir.join("Würfel.stl");
+        let cube = meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::repeat(10.0));
+        meshkit::stl::write_binary(&stl, &cube).unwrap();
+        let path = stl.display().to_string();
+        let (port, rx) = live::tests::fake_gui_with(move |v| match v["cmd"].as_str().unwrap() {
+            "export_model" if v["name"] == "Würfel" => {
+                format!("ok {}", json!({"path": path, "name": "Würfel", "triangles": 12}))
+            }
+            "export_model" => "err Mehrere Modelle geöffnet, keins ausgewählt: „Würfel“, „Bracket“".into(),
+            _ => "ok".into(),
+        });
+        let server = Server {
+            state: Arc::new(Mutex::new(State { s: Session::default(), live: LiveLink::new(false, port, None) })),
+            tool_router: Server::tool_router(),
+        };
+        let r = server.load_from_mslicer(Parameters(LoadFromMslicerArgs { name: None, cosmetic: None })).await.unwrap();
+        assert_eq!(r.is_error, Some(true));
+        let r = server
+            .load_from_mslicer(Parameters(LoadFromMslicerArgs { name: Some("Würfel".into()), cosmetic: None }))
+            .await
+            .unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        let info = server.state.lock().unwrap().s.mesh_info.clone().unwrap();
+        assert_eq!(info.triangles, 12);
+        assert!((info.size_mm[0] - 10.0).abs() < 1e-3, "{:?}", info.size_mm);
+
+        let r = server
+            .ask_choice(Parameters(args(json!({"question": "Welche Seite soll schön werden?", "options": ["Oben", "Vorne"]}))))
+            .await
+            .unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        let tip = std::iter::from_fn(|| rx.recv_timeout(std::time::Duration::from_secs(2)).ok())
+            .find(|c| c["cmd"] == "tip")
+            .expect("tip");
+        assert_eq!(tip["options"], json!(["Oben", "Vorne"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

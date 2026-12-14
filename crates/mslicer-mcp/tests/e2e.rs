@@ -90,7 +90,21 @@ fn tools_listed() {
     names.sort();
     assert_eq!(
         names,
-        ["analyze", "edit_supports", "generate_supports", "live_view", "load_mesh", "render", "slice", "suggest_orientations"]
+        [
+            "analyze",
+            "ask_choice",
+            "edit_supports",
+            "generate_supports",
+            "live_view",
+            "load_from_mslicer",
+            "load_mesh",
+            "mslicer_models",
+            "mslicer_resins",
+            "render",
+            "select_resin",
+            "slice",
+            "suggest_orientations"
+        ]
     );
 }
 
