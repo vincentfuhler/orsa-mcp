@@ -14,7 +14,7 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mslicer-mcp"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_orsa-mcp"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -27,7 +27,7 @@ impl Client {
             "initialize",
             json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}}),
         );
-        assert_eq!(init["serverInfo"]["name"], "mslicer-ai");
+        assert_eq!(init["serverInfo"]["name"], "orsa");
         c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         c
     }

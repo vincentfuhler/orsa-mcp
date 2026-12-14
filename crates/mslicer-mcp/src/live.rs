@@ -1,15 +1,17 @@
-//! Live-Ansicht: schiebt nach jedem Schritt Szene + Statuszeile an die mslicer-GUI
-//! (Fork-Branch `mslicer-ai-live`, Start mit `--live`). Protokoll siehe mslicer `system/live.rs`.
+//! Live-Ansicht: schiebt nach jedem Schritt Szene + Statuszeile an die ORSA-GUI
+//! (App ORSA, Start mit `--live`). Protokoll siehe ORSA `system/live.rs`.
 //!
 //! Umgebungsvariablen:
-//! - `MSLICER_LIVE=1`      Live-Ansicht automatisch beim ersten Schritt öffnen (GUI ggf. starten)
-//! - `MSLICER_LIVE_PORT`   Port (Standard 47830)
-//! - `MSLICER_GUI`         Pfad zur mslicer-GUI (Standard: ../upstream/target/release/mslicer neben diesem Repo)
-//! - `MSLICER_LIVE_CLIENT` Kennung gegenüber mslicer (Standard „mslicer-ai (PID n)“)
+//! (jeweils `ORSA_…` oder das frühere `MSLICER_…`; `ORSA_…` hat Vorrang)
+//! - `ORSA_LIVE=1`        Live-Ansicht automatisch beim ersten Schritt öffnen (GUI ggf. starten)
+//! - `ORSA_LIVE_PORT`     Port (Standard 47830)
+//! - `ORSA_GUI`           Pfad zur ORSA-GUI (Standard: ../upstream/target/release/ORSA.app neben
+//!   diesem Repo, sonst das frühere mslicer-ai.app bzw. das nackte Binary)
+//! - `ORSA_LIVE_CLIENT`   Kennung gegenüber ORSA (Standard „orsa-mcp (PID n)“)
 //!
 //! Nach jedem (Neu-)Verbinden geht `{"cmd":"hello","client":…,"pid":…}` an die GUI. Sie lässt nur
 //! eine Sitzung schreiben; ist eine andere verbunden, antwortet sie
-//! `err mslicer ist mit einer anderen Sitzung verbunden: <Besitzer>`. Dann pausiert die
+//! `err ORSA ist mit einer anderen Sitzung verbunden: <Besitzer>`. Dann pausiert die
 //! Live-Ansicht dieser Sitzung (keine Wiederholungen), bis `live_view open` erneut versucht wird
 //! oder `BLOCKED_RETRY` verstrichen ist.
 //!
@@ -34,7 +36,7 @@ use std::{
 
 pub const DEFAULT_PORT: u16 = 47830;
 
-/// Erkennungsmerkmal der Ablehnung durch mslicer (eine andere Sitzung schreibt).
+/// Erkennungsmerkmal der Ablehnung durch ORSA (eine andere Sitzung schreibt).
 const BUSY_MARKER: &str = "anderen Sitzung";
 /// Wie lange eine abgelehnte Sitzung keine Befehle mehr schickt.
 const BLOCKED_RETRY: Duration = Duration::from_secs(60);
@@ -46,10 +48,10 @@ pub struct SceneObject {
     /// `"model"` | `"supports"` | `"marker"` (optional, für die Anzeige in der GUI; Marker sind
     /// Hinweise, keine Druckobjekte)
     pub role: Option<&'static str>,
-    /// Modell-ID in mslicer (aus `export_model`): mslicer dreht dann das Original statt eine
+    /// Modell-ID in ORSA (aus `export_model`): ORSA dreht dann das Original statt eine
     /// Kopie anzuzeigen
     pub replaces: Option<u32>,
-    /// Markierungspunkte (Rolle `marker`, Druck-Rahmen); mslicer zeigt sie als Punkte
+    /// Markierungspunkte (Rolle `marker`, Druck-Rahmen); ORSA zeigt sie als Punkte
     pub points: Option<Vec<[f32; 3]>>,
 }
 
@@ -60,7 +62,7 @@ pub struct LiveScene {
     pub objects: Vec<SceneObject>,
     pub rotation_deg: Option<[f32; 3]>,
     pub supports: Option<usize>,
-    /// Nur Vorschau einer vorgeschlagenen Lage: mslicer lässt das Original unverändert, bis der
+    /// Nur Vorschau einer vorgeschlagenen Lage: ORSA lässt das Original unverändert, bis der
     /// Nutzer „Übernehmen“ klickt (bzw. `apply_preview`)
     pub preview: bool,
 }
@@ -78,7 +80,7 @@ pub struct LiveLink {
     platform: Option<([u32; 2], [f32; 3])>,
     /// Kennung für `hello`
     client: String,
-    /// Von mslicer abgelehnt (andere Sitzung verbunden): Meldung und Zeitpunkt
+    /// Von ORSA abgelehnt (andere Sitzung verbunden): Meldung und Zeitpunkt
     blocked: Option<(String, Instant)>,
 }
 
@@ -97,7 +99,7 @@ impl LiveLink {
         // je Instanz eigenes Verzeichnis (Drop räumt es ab; Tests laufen parallel)
         static INSTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("mslicer-ai-live-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orsa-live-{}-{n}", std::process::id()));
         Self {
             enabled,
             port,
@@ -115,9 +117,9 @@ impl LiveLink {
     }
 
     pub fn from_env() -> Self {
-        let enabled = std::env::var("MSLICER_LIVE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        let port = std::env::var("MSLICER_LIVE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
-        let gui = std::env::var_os("MSLICER_GUI").map(PathBuf::from).or_else(default_gui).filter(|p| p.exists());
+        let enabled = env_var("LIVE").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let port = env_var("LIVE_PORT").and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
+        let gui = env_var("GUI").map(PathBuf::from).or_else(default_gui).filter(|p| p.exists());
         Self::new(enabled, port, gui)
     }
 
@@ -204,7 +206,7 @@ impl LiveLink {
             return Ok(());
         }
         let gui = self.gui.clone().ok_or_else(|| {
-            anyhow!("mslicer-GUI läuft nicht mit --live auf Port {} und kein Pfad bekannt (MSLICER_GUI setzen)", self.port)
+            anyhow!("ORSA-GUI läuft nicht mit --live auf Port {} und kein Pfad bekannt (ORSA_GUI setzen)", self.port)
         })?;
         let running = self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
         if !running {
@@ -215,7 +217,7 @@ impl LiveLink {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .with_context(|| format!("mslicer starten: {}", gui.display()))?;
+                .with_context(|| format!("ORSA starten: {}", gui.display()))?;
             self.child = Some(child);
         }
         let start = Instant::now();
@@ -225,7 +227,7 @@ impl LiveLink {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        bail!("mslicer gestartet, aber Port {} antwortet nicht", self.port)
+        bail!("ORSA gestartet, aber Port {} antwortet nicht", self.port)
     }
 
     fn send(&mut self, cmd: Value) -> Result<()> {
@@ -248,7 +250,7 @@ impl LiveLink {
             match self.connect_hello() {
                 Ok(true) => {}
                 Ok(false) => bail!(
-                    "mslicer ist nicht erreichbar (Live-Kanal 127.0.0.1:{} antwortet nicht) – läuft mslicer mit eingeschaltetem Assistenten?",
+                    "ORSA ist nicht erreichbar (Live-Kanal 127.0.0.1:{} antwortet nicht) – läuft ORSA mit eingeschaltetem Assistenten?",
                     self.port
                 ),
                 Err(e) if is_busy(&e) && self.conn.is_some() => {}
@@ -285,19 +287,19 @@ impl LiveLink {
             return Ok(None);
         }
         if let Some(payload) = line.strip_prefix("ok ") {
-            let v = serde_json::from_str(payload).with_context(|| format!("Antwort von mslicer unlesbar: {payload}"))?;
+            let v = serde_json::from_str(payload).with_context(|| format!("Antwort von ORSA unlesbar: {payload}"))?;
             return Ok(Some(v));
         }
         let text = line.strip_prefix("err ").unwrap_or(line);
         if text.contains(BUSY_MARKER) {
             let msg = format!(
-                "{text}. Live-Ansicht dieser Sitzung pausiert – in mslicer übernehmen oder die andere \
+                "{text}. Live-Ansicht dieser Sitzung pausiert – in ORSA übernehmen oder die andere \
 Sitzung beenden, dann live_view open."
             );
             self.blocked = Some((msg.clone(), Instant::now()));
             return Err(Rejected { msg, busy: true }.into());
         }
-        Err(Rejected { msg: format!("mslicer: {text}"), busy: false }.into())
+        Err(Rejected { msg: format!("ORSA: {text}"), busy: false }.into())
     }
 
     /// Fehlertolerant: protokolliert nur (gleiche Meldung nicht wiederholt).
@@ -402,13 +404,13 @@ impl Drop for LiveLink {
     }
 }
 
-/// Hat mslicer selbst mit `err …` geantwortet (nicht: nicht erreichbar, andere Sitzung)?
+/// Hat ORSA selbst mit `err …` geantwortet (nicht: nicht erreichbar, andere Sitzung)?
 pub fn rejected_by_gui(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Rejected>().is_some_and(|r| !r.busy)
 }
 
 /// Fehlerantwort der GUI (`err …`), im Gegensatz zu Verbindungsfehlern. `busy`: abgelehnt, weil
-/// eine andere Sitzung mit mslicer verbunden ist.
+/// eine andere Sitzung mit ORSA verbunden ist.
 #[derive(Debug)]
 struct Rejected {
     msg: String,
@@ -427,23 +429,31 @@ fn is_busy(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Rejected>().is_some_and(|r| r.busy)
 }
 
-/// Kennung gegenüber mslicer: `MSLICER_LIVE_CLIENT` oder „mslicer-ai (PID n)“.
+/// Kennung gegenüber ORSA: `ORSA_LIVE_CLIENT` bzw. `MSLICER_LIVE_CLIENT` oder „orsa-mcp (PID n)“.
 fn client_id() -> String {
-    std::env::var("MSLICER_LIVE_CLIENT")
-        .ok()
+    env_var("LIVE_CLIENT")
         .map(|c| c.trim().to_owned())
         .filter(|c| !c.is_empty())
-        .unwrap_or_else(|| format!("mslicer-ai (PID {})", std::process::id()))
+        .unwrap_or_else(|| format!("orsa-mcp (PID {})", std::process::id()))
 }
 
-/// `<repo>/target/release/mslicer-mcp` → `<repo>/../upstream/target/release/…`;
-/// bevorzugt das App-Bundle (`scripts/bundle_macos_ai.sh`), sonst das nackte Binary.
+/// Umgebungsvariable `ORSA_<name>`, sonst die frühere `MSLICER_<name>` (leer = nicht gesetzt).
+fn env_var(name: &str) -> Option<String> {
+    ["ORSA_", "MSLICER_"]
+        .iter()
+        .find_map(|prefix| std::env::var(format!("{prefix}{name}")).ok().filter(|v| !v.trim().is_empty()))
+}
+
+/// `<repo>/target/release/orsa-mcp` → `<repo>/../upstream/target/release/…`;
+/// bevorzugt das App-Bundle `ORSA.app` (`scripts/bundle_macos_ai.sh`), dann das frühere
+/// `mslicer-ai.app`, sonst das nackte Binary.
 fn default_gui() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let repo = exe.parent()?.parent()?.parent()?;
     let rel = repo.parent()?.join("upstream/target/release");
-    let bundle = rel.join("mslicer-ai.app/Contents/MacOS/mslicer");
-    Some(if bundle.exists() { bundle } else { rel.join("mslicer") })
+    let candidates = ["ORSA.app/Contents/MacOS/orsa", "mslicer-ai.app/Contents/MacOS/mslicer"];
+    let bundle = candidates.iter().map(|c| rel.join(c)).find(|p| p.exists());
+    Some(bundle.unwrap_or_else(|| rel.join("mslicer")))
 }
 
 #[cfg(test)]
@@ -537,12 +547,12 @@ pub(crate) mod tests {
             if v["cmd"] == "status" {
                 "ok".into()
             } else {
-                "err mslicer ist mit einer anderen Sitzung verbunden: mslicer-chat".into()
+                "err ORSA ist mit einer anderen Sitzung verbunden: orsa-chat".into()
             }
         });
         let mut l = LiveLink::new(true, port, None);
         let err = l.open().unwrap_err().to_string();
-        assert!(err.contains("anderen Sitzung verbunden: mslicer-chat"), "{err}");
+        assert!(err.contains("anderen Sitzung verbunden: orsa-chat"), "{err}");
         assert_eq!(l.status().last_error.as_deref(), Some(err.as_str()));
         // weitere Schritte schicken nichts mehr, Meldung bleibt dieselbe
         l.status_line("x");
@@ -586,6 +596,6 @@ pub(crate) mod tests {
         assert!(l.status().last_error.is_none());
         let mut l = LiveLink::new(true, 1, None); // Port 1: niemand lauscht, keine GUI bekannt
         l.status_line("x");
-        assert!(l.status().last_error.unwrap().contains("MSLICER_GUI"));
+        assert!(l.status().last_error.unwrap().contains("ORSA_GUI"));
     }
 }

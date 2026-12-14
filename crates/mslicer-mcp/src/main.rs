@@ -1,4 +1,4 @@
-//! Lokaler MCP-Server (stdio) für den mslicer-ai-Workflow.
+//! Lokaler MCP-Server (stdio) für den ORSA-Workflow.
 //! stdout gehört dem Protokoll – Logs nur nach stderr.
 
 mod cards;
@@ -57,7 +57,7 @@ impl Push {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct LiveArgs {
-    /// "open" (Standard): Live-Ansicht in mslicer öffnen (GUI wird bei Bedarf gestartet);
+    /// "open" (Standard): Live-Ansicht in ORSA öffnen (GUI wird bei Bedarf gestartet);
     /// "close": nicht mehr senden; "status": Zustand abfragen.
     action: Option<String>,
 }
@@ -74,7 +74,7 @@ struct LoadMeshArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct LoadFromMslicerArgs {
-    /// Name des Modells in mslicer (aus `mslicer_models`). Weglassen: das ausgewählte bzw. einzige
+    /// Name des Modells in ORSA (aus `mslicer_models`). Weglassen: das ausgewählte bzw. einzige
     /// Modell.
     name: Option<String>,
     /// Sichtflächen (Modellkoordinaten) – dort möglichst keine Stützennarben.
@@ -86,13 +86,13 @@ struct PickFacesArgs {
     /// Optional: kurze Frage über dem Knopf (Standard: „Klicke auf die Flächen, die schön werden
     /// sollen …“).
     question: Option<String>,
-    /// Modellname in mslicer; Standard: das mit load_from_mslicer geladene bzw. ausgewählte Modell.
+    /// Modellname in ORSA; Standard: das mit load_from_mslicer geladene bzw. ausgewählte Modell.
     name: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct VisibleFacesArgs {
-    /// Modellname in mslicer; Standard: das mit load_from_mslicer geladene bzw. ausgewählte Modell.
+    /// Modellname in ORSA; Standard: das mit load_from_mslicer geladene bzw. ausgewählte Modell.
     name: Option<String>,
 }
 
@@ -108,7 +108,7 @@ struct SelectResinArgs {
 enum ChoiceOption {
     /// Knopftext, z. B. "Ja" oder "Oben"
     Text(String),
-    /// Knopf mit Aktion: `select_resin` = Harz-`id` aus `mslicer_resins`; mslicer setzt das Harz
+    /// Knopf mit Aktion: `select_resin` = Harz-`id` aus `mslicer_resins`; ORSA setzt das Harz
     /// beim Klick selbst.
     Detailed { label: String, select_resin: Option<String> },
 }
@@ -133,8 +133,8 @@ struct AnalyzeArgs {
     rotation_deg: Option<[f32; 3]>,
     params: Option<AnalysisParams>,
     cosmetic: Option<Cosmetic>,
-    /// Lage in mslicer nur als Vorschau zeigen (Original bleibt, bis der Nutzer „Übernehmen“
-    /// klickt). Standard: an, wenn das Modell aus mslicer stammt, die Live-Ansicht läuft und die
+    /// Lage in ORSA nur als Vorschau zeigen (Original bleibt, bis der Nutzer „Übernehmen“
+    /// klickt). Standard: an, wenn das Modell aus ORSA stammt, die Live-Ansicht läuft und die
     /// Rotation von der übernommenen abweicht. false = sofort übernehmen (nur auf ausdrücklichen
     /// Wunsch).
     preview: Option<bool>,
@@ -179,7 +179,7 @@ struct RenderArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct SliceArgs {
-    /// "mslicer" (Standard): aktuelle Auswahl in der mslicer-GUI (Drucker + Harzprofil) – dieselben
+    /// "orsa" bzw. "mslicer" (Standard): aktuelle Auswahl in der ORSA-GUI (Drucker + Harzprofil) – dieselben
     /// Werte, die der Nutzer sieht. Alternativ eingebauter Name (elegoo-saturn-4-ultra-16k) oder Pfad.
     profile: Option<String>,
     /// Ausgabedatei, Endung muss zum Profilformat passen (.goo).
@@ -221,7 +221,7 @@ impl Server {
         self.with_live(name, move |s, _| f(s), push).await
     }
 
-    /// Wie [`Self::with`], `f` darf zusätzlich mit mslicer sprechen (Anfragen über den Live-Kanal).
+    /// Wie [`Self::with`], `f` darf zusätzlich mit ORSA sprechen (Anfragen über den Live-Kanal).
     async fn with_live<T: Send + 'static>(
         &self,
         name: &'static str,
@@ -262,7 +262,7 @@ impl Server {
         .map_err(err)
     }
 
-    /// Reine Anfrage an mslicer (ohne Sitzung und Statuszeile).
+    /// Reine Anfrage an ORSA (ohne Sitzung und Statuszeile).
     async fn ask_mslicer(&self, cmd: Value) -> Result<Value, McpError> {
         let st = self.state.clone();
         tokio::task::spawn_blocking(move || {
@@ -282,7 +282,7 @@ fn loaded(i: &MeshInfo) -> Push {
         if i.warnings.is_empty() { String::new() } else { format!(" – {} Warnung(en)", i.warnings.len()) }))
 }
 
-/// Modellname für Anfragen an mslicer: angegeben, sonst das mit load_from_mslicer geladene.
+/// Modellname für Anfragen an ORSA: angegeben, sonst das mit load_from_mslicer geladene.
 fn mslicer_name(name: Option<String>, s: &Session) -> Option<String> {
     name.map(|n| n.trim().to_owned())
         .filter(|n| !n.is_empty())
@@ -325,9 +325,9 @@ impl Server {
         json(self.with("load_mesh", move |s| s.load_mesh(&a.path, a.scale, a.cosmetic), |_, i| loaded(i)).await)
     }
 
-    #[tool(description = "Das in mslicer geöffnete Modell laden – ERSTER Schritt, wenn der Nutzer von „dem Modell“, \
+    #[tool(description = "Das in ORSA geöffnete Modell laden – ERSTER Schritt, wenn der Nutzer von „dem Modell“, \
 „diesem Teil“ o. Ä. spricht. Nie nach Dateipfaden fragen. Holt das ausgewählte bzw. einzige Modell (sonst `name` \
-aus mslicer_models) mit Lage, Drehung und Skalierung wie in mslicer und lädt es wie load_mesh (setzt die Sitzung \
+aus mslicer_models) mit Lage, Drehung und Skalierung wie in ORSA und lädt es wie load_mesh (setzt die Sitzung \
 zurück). Ergebnis wie load_mesh.")]
     async fn load_from_mslicer(&self, Parameters(a): Parameters<LoadFromMslicerArgs>) -> Result<CallToolResult, McpError> {
         json(
@@ -348,7 +348,7 @@ zurück). Ergebnis wie load_mesh.")]
     }
 
     #[tool(description = "Sichtflächen vom Nutzer per Klick wählen lassen – IMMER statt in Worten nach „schönen \
-Seiten“ zu fragen. Zeigt in mslicer den Block „Sichtflächen wählen“ mit Knopf „In der 3D-Ansicht wählen“; der \
+Seiten“ zu fragen. Zeigt in ORSA den Block „Sichtflächen wählen“ mit Knopf „In der 3D-Ansicht wählen“; der \
 Nutzer klickt die Flächen an und bestätigt mit „Fertig“. Kehrt sofort zurück: danach den Zug OHNE weiteren Text \
 beenden. Die Antwort kommt als Chat-Nachricht („2 Sichtflächen gewählt (vorne, oben)“); dann \
 mslicer_visible_faces aufrufen (übernimmt sie in die Sitzung).")]
@@ -371,14 +371,14 @@ mslicer_visible_faces aufrufen (übernimmt sie in die Sitzung).")]
             .await;
         match r {
             Ok(_) => Ok(CallToolResult::success(vec![ContentBlock::text(
-                "Wahl gestartet – der Nutzer klickt die Flächen in mslicer an. Zug jetzt ohne weiteren Text beenden; \
+                "Wahl gestartet – der Nutzer klickt die Flächen in ORSA an. Zug jetzt ohne weiteren Text beenden; \
 danach mslicer_visible_faces aufrufen.",
             )])),
             Err(e) => json::<()>(Err(e)),
         }
     }
 
-    #[tool(description = "In mslicer gewählte Sichtflächen lesen und in die Sitzung übernehmen (dann meiden \
+    #[tool(description = "In ORSA gewählte Sichtflächen lesen und in die Sitzung übernehmen (dann meiden \
 analyze, suggest_orientations und generate_supports sie: keine Kontakte, Narben hoch gewichtet). Je Fläche: \
 Richtung (oben, vorne, …), mittlere Normale im Modell- und Analyse-Rahmen, Fläche, Dreiecks-Indizes. \
 load_from_mslicer übernimmt vorhandene Sichtflächen automatisch.")]
@@ -396,34 +396,34 @@ load_from_mslicer übernimmt vorhandene Sichtflächen automatisch.")]
                 },
                 |_, r| {
                     let state = if r.applied { "übernommen" } else { "nicht übernommen" };
-                    Push::status(format!("{} Sichtfläche(n) aus mslicer {state}", r.regions.len())).with_cards()
+                    Push::status(format!("{} Sichtfläche(n) aus ORSA {state}", r.regions.len())).with_cards()
                 },
             )
             .await,
         )
     }
 
-    #[tool(description = "Welche Modelle in mslicer geöffnet sind: Name, Dreiecke, ausgewählt, Größe (mm), Herkunft \
+    #[tool(description = "Welche Modelle in ORSA geöffnet sind: Name, Dreiecke, ausgewählt, Größe (mm), Herkunft \
 (file, project, unsaved, assistant = eigene Live-Ansicht). Für load_from_mslicer(name), wenn mehrere offen sind.")]
     async fn mslicer_models(&self) -> Result<CallToolResult, McpError> {
         json(self.ask_mslicer(json!({"cmd": "list_models"})).await)
     }
 
-    #[tool(description = "Harzprofile in mslicer (id, Name, Kalibrierstatus, Schichthöhe, Belichtung) und das \
+    #[tool(description = "Harzprofile in ORSA (id, Name, Kalibrierstatus, Schichthöhe, Belichtung) und das \
 aktuell gewählte (`selected`, `modified` = Werte weichen vom Profil ab). Vor einer Harz-Rückfrage per ask_choice.")]
     async fn mslicer_resins(&self) -> Result<CallToolResult, McpError> {
         json(self.ask_mslicer(json!({"cmd": "list_resins"})).await)
     }
 
-    #[tool(description = "Harzprofil in mslicer wählen (wie die Auswahl unter Slicen › Harz). NUR nach ausdrücklicher \
-Wahl des Nutzers – sonst ask_choice mit passenden Profilen. Optionen mit select_resin setzt mslicer beim Klick schon \
+    #[tool(description = "Harzprofil in ORSA wählen (wie die Auswahl unter Slicen › Harz). NUR nach ausdrücklicher \
+Wahl des Nutzers – sonst ask_choice mit passenden Profilen. Optionen mit select_resin setzt ORSA beim Klick schon \
 selbst; dann nicht erneut aufrufen.")]
     async fn select_resin(&self, Parameters(a): Parameters<SelectResinArgs>) -> Result<CallToolResult, McpError> {
         json(self.ask_mslicer(json!({"cmd": "select_resin", "name": a.name})).await)
     }
 
-    #[tool(description = "Rückfrage mit festen Antworten als Knöpfe in mslicer stellen (statt Text wie „wähle unter …“). \
-Für Harz: Optionen mit select_resin (id aus mslicer_resins) plus \"Wie in mslicer eingestellt\". Richtungen in \
+    #[tool(description = "Rückfrage mit festen Antworten als Knöpfe in ORSA stellen (statt Text wie „wähle unter …“). \
+Für Harz: Optionen mit select_resin (id aus mslicer_resins) plus \"Wie in ORSA eingestellt\". Richtungen in \
 Alltagsbegriffen (oben, unten, vorne, …). Kehrt sofort zurück: danach den Zug OHNE weiteren Text beenden – die Antwort \
 kommt als nächste Chat-Nachricht.")]
     async fn ask_choice(&self, Parameters(a): Parameters<AskChoiceArgs>) -> Result<CallToolResult, McpError> {
@@ -444,7 +444,7 @@ kommt als nächste Chat-Nachricht.")]
 
     #[tool(description = "Druckbarkeitsanalyse für eine Rotation: Inseln, Überhangfläche, Saugnäpfe, Harzfallen, \
 geschlossene Hohlräume, Querschnitt/Abzugsfläche je Schicht, Narben auf Sichtflächen. Setzt die aktuelle Rotation. \
-Bei einem Modell aus mslicer erscheint eine neue Rotation dort nur als VORSCHAU (Original unverändert, Leiste \
+Bei einem Modell aus ORSA erscheint eine neue Rotation dort nur als VORSCHAU (Original unverändert, Leiste \
 „Übernehmen“/„Verwerfen“); Stützen erst nach der Übernahme. Ergebnis `preview` sagt, ob es eine Vorschau ist.")]
     async fn analyze(&self, Parameters(a): Parameters<AnalyzeArgs>) -> Result<CallToolResult, McpError> {
         let r = self
@@ -471,15 +471,15 @@ Bei einem Modell aus mslicer erscheint eine neue Rotation dort nur als VORSCHAU 
             let mut v = serde_json::to_value(a).unwrap_or(Value::Null);
             if preview {
                 v["preview"] = json!(true);
-                v["next"] = json!("Vorschau in mslicer – Zug beenden; der Nutzer klickt „Übernehmen“ oder „Verwerfen“ (kommt als Chat-Nachricht), dann apply_orientation");
+                v["next"] = json!("Vorschau in ORSA – Zug beenden; der Nutzer klickt „Übernehmen“ oder „Verwerfen“ (kommt als Chat-Nachricht), dann apply_orientation");
             }
             v
         }))
     }
 
-    #[tool(description = "Lage-Vorschau aus analyze übernehmen (mslicer dreht das Original, legt es auf die Platte, \
+    #[tool(description = "Lage-Vorschau aus analyze übernehmen (ORSA dreht das Original, legt es auf die Platte, \
 ⌘Z-Eintrag) bzw. mit discard:true verwerfen. Aufrufen, wenn der Nutzer zugestimmt hat (Chat-Antwort „Übernehmen …“ \
-oder ausdrücklich im Text); hat er schon in mslicer geklickt, gleicht es nur die Sitzung an. Danach generate_supports.")]
+oder ausdrücklich im Text); hat er schon in ORSA geklickt, gleicht es nur die Sitzung an. Danach generate_supports.")]
     async fn apply_orientation(&self, Parameters(a): Parameters<ApplyOrientationArgs>) -> Result<CallToolResult, McpError> {
         let discard = a.discard.unwrap_or(false);
         json(
@@ -571,7 +571,7 @@ magenta, Stützen/Raft grün, Inseln rote Punkte, Plattformgitter 5 mm).")]
         Ok(CallToolResult::success(content))
     }
 
-    #[tool(description = "Modell (+ Stützen/Raft, falls vorhanden) mit mslicer zu .goo slicen, Datei zurücklesen und prüfen. \
+    #[tool(description = "Modell (+ Stützen/Raft, falls vorhanden) mit ORSA zu .goo slicen, Datei zurücklesen und prüfen. \
 Verweigert, solange ungestützte Inseln existieren.")]
     async fn slice(&self, Parameters(a): Parameters<SliceArgs>) -> Result<CallToolResult, McpError> {
         json(
@@ -585,9 +585,9 @@ Verweigert, solange ungestützte Inseln existieren.")]
         )
     }
 
-    #[tool(description = "Live-Ansicht in der mslicer-GUI steuern: action \"open\" (Standard; startet mslicer mit --live, \
+    #[tool(description = "Live-Ansicht in der ORSA-GUI steuern: action \"open\" (Standard; startet ORSA mit --live, \
 falls nötig), \"close\" oder \"status\". Danach erscheint jeder Schritt (Modell, Rotation, Stützen, Inseln, Slice-Ergebnis) \
-live im mslicer-Fenster, inkl. Protokoll unten rechts.")]
+live im ORSA-Fenster, inkl. Protokoll unten rechts.")]
     async fn live_view(&self, Parameters(a): Parameters<LiveArgs>) -> Result<CallToolResult, McpError> {
         let action = a.action.unwrap_or_else(|| "open".into());
         let st = self.state.clone();
@@ -623,9 +623,9 @@ live im mslicer-Fenster, inkl. Protokoll unten rechts.")]
 
 #[tool_handler(
     router = self.tool_router,
-    name = "mslicer-ai",
+    name = "orsa",
     version = "0.1.0",
-    instructions = "Resin-Slicer-Werkzeuge (mslicer-ai). Ablauf: load_from_mslicer (Modell aus mslicer; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) (in mslicer nur Vorschau; Nutzer uebernimmt, dann apply_orientation) -> generate_supports -> render (Overlays pruefen) -> edit_supports -> slice. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie mslicer). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
+    instructions = "Resin-Slicer-Werkzeuge (ORSA). Ablauf: load_from_mslicer (Modell aus ORSA; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) (in ORSA nur Vorschau; Nutzer uebernimmt, dann apply_orientation) -> generate_supports -> render (Overlays pruefen) -> edit_supports -> slice. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie ORSA). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
 )]
 impl ServerHandler for Server {}
 
@@ -643,7 +643,7 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--import-elegoo-resins") {
         let printer = args.get(i + 1).cloned().unwrap_or_else(|| "ELEGOO Saturn 4 Ultra 16K".into());
-        let dir = profile::mslicer_config_dir().ok_or_else(|| anyhow::anyhow!("mslicer-Konfigurationsordner unbekannt"))?;
+        let dir = profile::config_dir().ok_or_else(|| anyhow::anyhow!("ORSA-Konfigurationsordner unbekannt"))?;
         let report = profile::elegoo::import(
             std::path::Path::new(profile::elegoo::DEFAULT_SATELLITE),
             &printer,
@@ -654,10 +654,10 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if std::env::args().any(|a| a == "--version") {
-        println!("mslicer-mcp {}", env!("CARGO_PKG_VERSION"));
+        println!("orsa-mcp {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    eprintln!("mslicer-mcp {} – MCP über stdio", env!("CARGO_PKG_VERSION"));
+    eprintln!("orsa-mcp {} – MCP über stdio", env!("CARGO_PKG_VERSION"));
     let service = Server::new().serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
@@ -675,7 +675,7 @@ mod tests {
     fn choice_tip_options() {
         let cmd = choice_tip(args(json!({
             "question": "Welches Harz?",
-            "options": ["Wie in mslicer eingestellt", {"label": "Elegoo Grau", "select_resin": "elegoo-grau"}, {"label": "Andere"}],
+            "options": ["Wie in ORSA eingestellt", {"label": "Elegoo Grau", "select_resin": "elegoo-grau"}, {"label": "Andere"}],
             "allow_free_text": true,
             "tab": "slice",
         })))
@@ -685,7 +685,7 @@ mod tests {
         assert_eq!(cmd["title"], "Welches Harz?");
         assert_eq!(
             cmd["options"],
-            json!(["Wie in mslicer eingestellt", {"label": "Elegoo Grau", "action": {"select_resin": "elegoo-grau"}}, "Andere"])
+            json!(["Wie in ORSA eingestellt", {"label": "Elegoo Grau", "action": {"select_resin": "elegoo-grau"}}, "Andere"])
         );
         assert!(cmd["text"].as_str().unwrap().contains("im Chat"));
         // zu wenige Optionen, leere Frage
@@ -700,7 +700,7 @@ mod tests {
     /// einen tip und kehrt sofort zurück.
     #[tokio::test]
     async fn load_from_mslicer_and_ask_choice() {
-        let dir = std::env::temp_dir().join(format!("mslicer-mcp-export-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orsa-mcp-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let stl = dir.join("Würfel.stl");
         let cube = meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::repeat(10.0));
@@ -740,12 +740,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Sichtflächen aus mslicer: load_from_mslicer übernimmt gespeicherte, die Live-Szene verweist
+    /// Sichtflächen aus ORSA: load_from_mslicer übernimmt gespeicherte, die Live-Szene verweist
     /// per `replaces` auf das Original, pick_visible_faces fragt das geladene Modell an,
     /// mslicer_visible_faces übernimmt die Wahl (analyze sieht sie) – nur, wenn das Modell passt.
     #[tokio::test]
     async fn visible_faces_from_mslicer() {
-        let dir = std::env::temp_dir().join(format!("mslicer-mcp-faces-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("orsa-mcp-faces-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let stl = dir.join("Würfel.stl");
         let cube = meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::repeat(10.0));

@@ -1,7 +1,7 @@
 //! Import der Harz-Voreinstellungen aus einer lokal installierten ELEGOO SatelLite.
 //!
 //! Es werden nur Werte gelesen (Belichtung, Schichten, Dichte, Typ) und als eigene Harzprofile im
-//! mslicer-Konfigurationsordner abgelegt. Es werden keine Elegoo-Dateien kopiert oder ins Repo
+//! ORSA-Konfigurationsordner abgelegt. Es werden keine Elegoo-Dateien kopiert oder ins Repo
 //! übernommen; jeder Nutzer importiert aus seiner eigenen Installation.
 
 use crate::Resin;
@@ -65,7 +65,7 @@ pub fn import(satellite_dir: &Path, printer: &str, out_dir: &Path, version: Opti
         let lift = num(pp, "vd_printer_printer_para_lift_dis").unwrap_or(0.0);
         let (lift_note, lift_vals) = if lift <= 0.0 {
             (
-                "Hub im Elegoo-Profil 0 (Kippwanne, Drucker steuert die Bewegung) – Hubwerte aus dem mslicer-ai-Platzhalter",
+                "Hub im Elegoo-Profil 0 (Kippwanne, Drucker steuert die Bewegung) – Hubwerte aus dem ORSA-Platzhalter",
                 (
                     placeholder.lift_distance_mm,
                     placeholder.lift_speed_mm_min,

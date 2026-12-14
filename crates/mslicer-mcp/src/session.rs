@@ -26,18 +26,18 @@ pub struct Session {
     pub analysis: Option<Analysis>,
     pub supports: Option<SupportSet>,
     pub support_report: Option<SupportReport>,
-    /// Für die Ergebnis-Karten in mslicer (Netz, Lagevorschläge).
+    /// Für die Ergebnis-Karten in ORSA (Netz, Lagevorschläge).
     pub mesh_info: Option<MeshInfo>,
     pub suggestions: Option<Vec<Scored>>,
-    /// Herkunft aus mslicer (`load_from_mslicer`): Modell-ID für `replaces`, Name, Zuordnung der
+    /// Herkunft aus ORSA (`load_from_mslicer`): Modell-ID für `replaces`, Name, Zuordnung der
     /// Dreiecke der exportierten STL zu `mesh`.
     pub mslicer: Option<MslicerModel>,
-    /// In mslicer per Klick gewählte Sichtflächen (Regionen, Indizes in `mesh`); gelten
+    /// In ORSA per Klick gewählte Sichtflächen (Regionen, Indizes in `mesh`); gelten
     /// zusätzlich zu `cosmetic` in analyze/suggest/generate/render.
     pub picked: Vec<Vec<u32>>,
-    /// Die aktuelle Rotation ist in mslicer nur als Vorschau gezeigt (noch nicht übernommen).
+    /// Die aktuelle Rotation ist in ORSA nur als Vorschau gezeigt (noch nicht übernommen).
     pub preview: bool,
-    /// Rotation, die das Modell in mslicer hat (zuletzt übernommen; relativ zum Export).
+    /// Rotation, die das Modell in ORSA hat (zuletzt übernommen; relativ zum Export).
     pub applied_rotation: [f32; 3],
     /// Stand vor der Vorschau (für „Verwerfen“).
     saved: Option<Saved>,
@@ -54,7 +54,7 @@ struct Saved {
 /// Ergebnis von `apply_orientation`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct PreviewOutcome {
-    /// Lage übernommen (Original in mslicer gedreht, auf der Platte)
+    /// Lage übernommen (Original in ORSA gedreht, auf der Platte)
     pub applied: bool,
     /// Vorschau verworfen (Lage wie vorher)
     pub discarded: bool,
@@ -67,11 +67,11 @@ pub struct PreviewOutcome {
 pub struct MslicerModel {
     pub id: Option<u32>,
     pub name: String,
-    /// je Dreieck der STL (= Dreieck in mslicer) sein Index in `mesh`
+    /// je Dreieck der STL (= Dreieck in ORSA) sein Index in `mesh`
     pub face_map: Vec<Option<u32>>,
 }
 
-/// Eine Sichtfläche aus mslicer, ausgewertet für Claude.
+/// Eine Sichtfläche aus ORSA, ausgewertet für Claude.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct VisibleRegion {
     /// Richtung in Alltagsbegriffen (Modellrahmen, vorne = −Y): oben, unten, vorne, hinten, links, rechts
@@ -83,7 +83,7 @@ pub struct VisibleRegion {
     pub normal_analysis: Option<[f32; 3]>,
     pub area_mm2: f32,
     pub triangles: usize,
-    /// Dreiecks-Indizes (wie in mslicer bzw. der exportierten STL)
+    /// Dreiecks-Indizes (wie in ORSA bzw. der exportierten STL)
     pub faces: Vec<u32>,
 }
 
@@ -92,7 +92,7 @@ pub struct VisibleFaces {
     pub model: String,
     /// In die Sitzung übernommen (Netz passt): analyze/suggest/generate meiden diese Flächen.
     pub applied: bool,
-    /// Wahl läuft in mslicer noch (Nutzer hat „Fertig“ noch nicht geklickt).
+    /// Wahl läuft in ORSA noch (Nutzer hat „Fertig“ noch nicht geklickt).
     pub picking: bool,
     pub regions: Vec<VisibleRegion>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -109,7 +109,7 @@ pub struct MeshInfo {
     pub surface_mm2: f32,
     pub topology: EdgeReport,
     pub warnings: Vec<String>,
-    /// Aus mslicer übernommene Sichtflächen (load_from_mslicer)
+    /// Aus ORSA übernommene Sichtflächen (load_from_mslicer)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visible_faces: Option<String>,
 }
@@ -132,11 +132,11 @@ impl Session {
         self.load_mesh_mapped(path, scale, cosmetic).map(|(info, _)| info)
     }
 
-    /// Modell aus mslicer (Antwort von `export_model`): wie [`Self::load_mesh`], merkt Modell-ID und
+    /// Modell aus ORSA (Antwort von `export_model`): wie [`Self::load_mesh`], merkt Modell-ID und
     /// Namen (die Live-Szene dreht dann das Original statt einer Kopie) und übernimmt dort
     /// gespeicherte Sichtflächen.
     pub fn load_from_mslicer(&mut self, export: &serde_json::Value, cosmetic: Option<Cosmetic>) -> Result<MeshInfo> {
-        let path = export["path"].as_str().ok_or_else(|| anyhow!("mslicer lieferte keinen Pfad: {export}"))?;
+        let path = export["path"].as_str().ok_or_else(|| anyhow!("ORSA lieferte keinen Pfad: {export}"))?;
         let (mut info, face_map) = self.load_mesh_mapped(path, None, cosmetic)?;
         let name = export["name"].as_str().unwrap_or("Modell").to_owned();
         let id = export["id"].as_u64().and_then(|i| u32::try_from(i).ok());
@@ -144,13 +144,13 @@ impl Session {
         let regions: Vec<Vec<u32>> = serde_json::from_value(export["visible_faces"].clone()).unwrap_or_default();
         if !regions.is_empty() {
             let n = self.set_picked(&regions);
-            info.visible_faces = Some(format!("{n} Sichtfläche(n) aus mslicer übernommen"));
+            info.visible_faces = Some(format!("{n} Sichtfläche(n) aus ORSA übernommen"));
         }
         self.mesh_info = Some(info.clone());
         Ok(info)
     }
 
-    /// Übernimmt Sichtflächen aus mslicer (Dreiecks-Indizes der exportierten STL); liefert die
+    /// Übernimmt Sichtflächen aus ORSA (Dreiecks-Indizes der exportierten STL); liefert die
     /// Zahl der übernommenen Regionen.
     pub fn set_picked(&mut self, regions: &[Vec<u32>]) -> usize {
         self.picked = regions.iter().map(|r| self.map_faces(r)).filter(|r| !r.is_empty()).collect();
@@ -158,7 +158,7 @@ impl Session {
         self.picked.len()
     }
 
-    /// Dreiecks-Indizes aus mslicer (STL-Reihenfolge) → Indizes in `mesh`, sortiert.
+    /// Dreiecks-Indizes aus ORSA (STL-Reihenfolge) → Indizes in `mesh`, sortiert.
     fn map_faces(&self, faces: &[u32]) -> Vec<u32> {
         let map = self.mslicer.as_ref().map(|m| &m.face_map);
         let n_faces = self.mesh.as_ref().map_or(0, |m| m.faces.len());
@@ -175,7 +175,7 @@ impl Session {
         v
     }
 
-    /// Antwort von `visible_faces` (mslicer) auswerten: Passt sie zum geladenen Modell (gleiche
+    /// Antwort von `visible_faces` (ORSA) auswerten: Passt sie zum geladenen Modell (gleiche
     /// ID bzw. Name und Dreieckszahl), werden die Flächen übernommen und im Modell- und
     /// Analyse-Rahmen beschrieben; sonst nur gemeldet.
     pub fn apply_visible_faces(&mut self, v: &serde_json::Value) -> VisibleFaces {
@@ -223,14 +223,14 @@ zuerst load_from_mslicer"
                 .collect()
         };
         if picking {
-            notes.push("Wahl läuft in mslicer noch – nach „Fertig“ erneut abfragen".into());
+            notes.push("Wahl läuft in ORSA noch – nach „Fertig“ erneut abfragen".into());
         } else if out.is_empty() {
             notes.push("Keine Sichtflächen gewählt".into());
         }
         VisibleFaces { model, applied: same, picking, regions: out, notes }
     }
 
-    /// Sichtflächen für Analyse/Stützen: `cosmetic` plus die in mslicer gewählten Flächen.
+    /// Sichtflächen für Analyse/Stützen: `cosmetic` plus die in ORSA gewählten Flächen.
     pub fn effective_cosmetic(&self) -> Cosmetic {
         let mut c = self.cosmetic.clone();
         c.faces.extend(self.picked.iter().flatten());
@@ -310,13 +310,13 @@ zuerst load_from_mslicer"
         self.analyze_with_preview(rot, params, cosmetic, false)
     }
 
-    /// Standard für `analyze`: Vorschau, wenn das Modell aus mslicer stammt, die Live-Ansicht
+    /// Standard für `analyze`: Vorschau, wenn das Modell aus ORSA stammt, die Live-Ansicht
     /// läuft und die Rotation von der übernommenen abweicht.
     pub fn default_preview(&self, rot: Option<[f32; 3]>, live: bool) -> bool {
         live && self.mslicer.as_ref().is_some_and(|m| m.id.is_some()) && rot.unwrap_or(self.rotation) != self.applied_rotation
     }
 
-    /// Wie [`Self::analyze`]; `preview`: Lage in mslicer nur als Vorschau zeigen (Original bleibt,
+    /// Wie [`Self::analyze`]; `preview`: Lage in ORSA nur als Vorschau zeigen (Original bleibt,
     /// bis der Nutzer übernimmt). Ohne Vorschau gilt die Rotation sofort als übernommen.
     pub fn analyze_with_preview(
         &mut self,
@@ -353,7 +353,7 @@ zuerst load_from_mslicer"
         Ok(a)
     }
 
-    /// Vorschau in der Sitzung übernehmen (mslicer hat das Original gedreht).
+    /// Vorschau in der Sitzung übernehmen (ORSA hat das Original gedreht).
     fn accept_preview(&mut self) {
         self.preview = false;
         self.applied_rotation = self.rotation;
@@ -371,13 +371,13 @@ zuerst load_from_mslicer"
         self.preview = false;
     }
 
-    /// `apply_orientation`: Vorschau in mslicer übernehmen bzw. verwerfen und die Sitzung
-    /// angleichen. Hat der Nutzer schon in mslicer geklickt, meldet mslicer das (`already`).
+    /// `apply_orientation`: Vorschau in ORSA übernehmen bzw. verwerfen und die Sitzung
+    /// angleichen. Hat der Nutzer schon in ORSA geklickt, meldet ORSA das (`already`).
     pub fn resolve_preview(&mut self, live: &mut LiveLink, discard: bool) -> Result<PreviewOutcome> {
         let cmd = if discard { "discard_preview" } else { "apply_preview" };
         let reply = live.request(serde_json::json!({ "cmd": cmd }));
         let note = match reply {
-            Ok(v) if v["already"] == true => Some("in mslicer bereits übernommen".to_owned()),
+            Ok(v) if v["already"] == true => Some("in ORSA bereits übernommen".to_owned()),
             Ok(_) => None,
             // mslicer kennt keine offene Vorschau
             Err(e) if crate::live::rejected_by_gui(&e) => {
@@ -390,7 +390,7 @@ zuerst load_from_mslicer"
                     bail!("{e:#} – vom Nutzer verworfen? Lage nicht übernommen; bei Bedarf analyze erneut (Vorschau)");
                 }
             }
-            Err(e) => Some(format!("mslicer nicht erreichbar, nur in der Sitzung: {e:#}")),
+            Err(e) => Some(format!("ORSA nicht erreichbar, nur in der Sitzung: {e:#}")),
         };
         if discard {
             self.drop_preview();
@@ -476,10 +476,10 @@ zuerst load_from_mslicer"
     }
 
     /// Stützen/Slicen erst nach Übernahme der Lage: keine offene Vorschau, und bei einem Modell
-    /// aus mslicer keine andere Rotation als die übernommene.
+    /// aus ORSA keine andere Rotation als die übernommene.
     fn check_applied(&self, rot: Option<[f32; 3]>) -> Result<()> {
         if self.preview {
-            bail!("Lage ist erst als Vorschau gezeigt – der Nutzer muss sie in mslicer übernehmen (oder apply_orientation nach seiner Zustimmung)");
+            bail!("Lage ist erst als Vorschau gezeigt – der Nutzer muss sie in ORSA übernehmen (oder apply_orientation nach seiner Zustimmung)");
         }
         let linked = self.mslicer.as_ref().is_some_and(|m| m.id.is_some());
         if linked && rot.is_some_and(|r| r != self.applied_rotation) {
@@ -532,7 +532,7 @@ zuerst load_from_mslicer"
 }
 
 impl Session {
-    /// Aktuelle Szene im Druck-Rahmen für die Live-Ansicht (mslicer-GUI).
+    /// Aktuelle Szene im Druck-Rahmen für die Live-Ansicht (ORSA-GUI).
     pub fn live_scene(&self) -> Option<(String, LiveScene)> {
         let model = self.mesh.as_ref()?;
         let (oriented, _) = model.oriented(self.rotation);
@@ -550,7 +550,7 @@ impl Session {
             Some(set) => {
                 let (m, s) = supportgen::print_meshes(&oriented, set);
                 objs.push(SceneObject {
-                    name: format!("{name} (mslicer-ai)"),
+                    name: format!("{name} (ORSA)"),
                     mesh: m,
                     color: [0.72, 0.72, 0.78],
                     role: Some("model"),
@@ -570,7 +570,7 @@ impl Session {
             }
             None => {
                 objs.push(SceneObject {
-                    name: format!("{name} (mslicer-ai)"),
+                    name: format!("{name} (ORSA)"),
                     mesh: oriented,
                     color: [0.72, 0.72, 0.78],
                     role: Some("model"),
@@ -629,10 +629,10 @@ pub fn side_label(n: &V3) -> &'static str {
     }
 }
 
-/// `mslicer` (Standard) = aktuelle Auswahl in der mslicer-GUI (Drucker + Harzprofil).
+/// `mslicer` bzw. `orsa` (Standard) = aktuelle Auswahl in der ORSA-GUI (Drucker + Harzprofil).
 pub fn load_profile_with_notes(name_or_path: &str) -> Result<(Profile, Vec<String>)> {
-    if name_or_path == "mslicer" {
-        let dir = profile::mslicer_config_dir().ok_or_else(|| anyhow!("mslicer-Konfigurationsordner unbekannt"))?;
+    if name_or_path == "mslicer" || name_or_path.eq_ignore_ascii_case("orsa") {
+        let dir = profile::config_dir().ok_or_else(|| anyhow!("ORSA-Konfigurationsordner unbekannt"))?;
         return profile::from_mslicer_selection(&dir);
     }
     Ok((load_profile(name_or_path)?, Vec::new()))
@@ -683,8 +683,8 @@ mod tests {
         assert!(rep.height_mm > 25.0 + 5.0);
     }
 
-    /// Lage-Vorschau (Modell aus mslicer): Stützen/Slicen erst nach Übernahme; Verwerfen stellt
-    /// den Stand davor wieder her; lehnt mslicer ab (verworfen), wird nichts übernommen.
+    /// Lage-Vorschau (Modell aus ORSA): Stützen/Slicen erst nach Übernahme; Verwerfen stellt
+    /// den Stand davor wieder her; lehnt ORSA ab (verworfen), wird nichts übernommen.
     #[test]
     fn preview_then_discard_or_apply() {
         let (port, rx) = crate::live::tests::fake_gui_with(|v| match v["cmd"].as_str().unwrap() {

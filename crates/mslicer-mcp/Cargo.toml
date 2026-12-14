@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# ORSA: Binary heißt `orsa-mcp` (Paket und Ordner behalten den Namen `mslicer-mcp`).
+autobins = false
+
+[[bin]]
+name = "orsa-mcp"
+path = "src/main.rs"
 
 [dependencies]
 analyze.workspace = true

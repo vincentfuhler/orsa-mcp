@@ -1,4 +1,4 @@
-//! Ergebnis-Karten für die rechte Karte in mslicer (Befehl `card` im Live-Kanal).
+//! Ergebnis-Karten für die rechte Karte in ORSA (Befehl `card` im Live-Kanal).
 //!
 //! Eine Karte gehört zu einem Reiter des Menübands (`model`, `orient`, `supports`) und
 //! ersetzt dort die lokalen Werte der App, solange die Sitzung zum angezeigten Modell passt.

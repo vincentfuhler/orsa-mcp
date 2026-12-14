@@ -115,7 +115,7 @@ impl Profile {
 
 // ------------------------------------------------------------------ gemeinsame Harzprofile
 
-/// Harzprofil im Format der mslicer-GUI (`<mslicer-config>/resins/*.toml`).
+/// Harzprofil im Format der ORSA-GUI (`<ORSA-config>/resins/*.toml`).
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Resin {
@@ -141,7 +141,7 @@ pub struct Resin {
     pub bottom_retract_speed_mm_min: f32,
 }
 
-/// Aktuelle Auswahl, die die mslicer-GUI nach `<mslicer-config>/mslicer-ai/current.toml` schreibt.
+/// Aktuelle Auswahl, die die ORSA-GUI nach `<ORSA-config>/mslicer-ai/current.toml` schreibt.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Current {
     pub printer_name: String,
@@ -152,11 +152,28 @@ pub struct Current {
     pub modified: bool,
 }
 
-/// Konfigurationsordner der mslicer-GUI (`MSLICER_CONFIG_DIR` oder Systemstandard + `mslicer`).
-pub fn mslicer_config_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("MSLICER_CONFIG_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| dirs::config_dir().map(|d| d.join("mslicer")))
+/// Name des Konfigurationsordners der ORSA-GUI unter dem Systemordner (macOS:
+/// `~/Library/Application Support/ORSA`).
+pub const CONFIG_DIR_NAME: &str = "ORSA";
+/// Früherer Ordner (mslicer); gilt, solange ORSA noch nicht gestartet wurde.
+pub const LEGACY_CONFIG_DIR_NAME: &str = "mslicer";
+
+/// Konfigurationsordner der ORSA-GUI (Harzprofile `resins/`, Auswahl `mslicer-ai/current.toml`):
+/// `ORSA_CONFIG_DIR` bzw. `MSLICER_CONFIG_DIR`, sonst Systemstandard + `ORSA`; gibt es den noch
+/// nicht, aber den früheren Ordner von mslicer, dann diesen.
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    let env = ["ORSA_CONFIG_DIR", "MSLICER_CONFIG_DIR"]
+        .iter()
+        .find_map(|v| std::env::var_os(v).filter(|d| !d.is_empty()))
+        .map(std::path::PathBuf::from);
+    env.or_else(|| Some(config_dir_in(&dirs::config_dir()?)))
+}
+
+/// Wie [`config_dir`] ohne Umgebungsvariablen, unter `base`.
+pub fn config_dir_in(base: &Path) -> std::path::PathBuf {
+    let dir = base.join(CONFIG_DIR_NAME);
+    let legacy = base.join(LEGACY_CONFIG_DIR_NAME);
+    if !dir.is_dir() && legacy.is_dir() { legacy } else { dir }
 }
 
 impl Resin {
@@ -187,25 +204,25 @@ impl Resin {
     }
 }
 
-/// Profil aus der aktuellen mslicer-Auswahl (Drucker + Harzprofil). Liefert zusätzlich Hinweise.
+/// Profil aus der aktuellen ORSA-Auswahl (Drucker + Harzprofil). Liefert zusätzlich Hinweise.
 pub fn from_mslicer_selection(config_dir: &Path) -> Result<(Profile, Vec<String>)> {
     let current_path = config_dir.join("mslicer-ai").join("current.toml");
     let text = std::fs::read_to_string(&current_path)
-        .with_context(|| format!("Keine Auswahl aus mslicer gefunden ({})", current_path.display()))?;
+        .with_context(|| format!("Keine Auswahl aus ORSA gefunden ({})", current_path.display()))?;
     let cur: Current = toml::from_str(&text).context("current.toml ungültig")?;
-    let stem = cur.resin.clone().context("In mslicer ist kein Harzprofil gewählt")?;
+    let stem = cur.resin.clone().context("In ORSA ist kein Harzprofil gewählt")?;
     let resin = Resin::load(config_dir.join("resins").join(format!("{stem}.toml")))?;
     let mut notes = Vec::new();
     if !resin.calibrated {
         notes.push(format!("Harzprofil „{}“ ist nicht kalibriert", resin.name));
     }
     if cur.modified {
-        notes.push("In mslicer weichen die Projektwerte vom Harzprofil ab – gesliced wird mit dem gespeicherten Profil".into());
+        notes.push("In ORSA weichen die Projektwerte vom Harzprofil ab – gesliced wird mit dem gespeicherten Profil".into());
     }
     let profile = Profile {
         printer: Printer {
             name: cur.printer_name.clone(),
-            source: "Auswahl in mslicer (current.toml)".into(),
+            source: "Auswahl in ORSA (current.toml)".into(),
             format: "goo".into(),
             resolution_px: cur.resolution_px,
             build_volume_mm: cur.build_volume_mm,
@@ -230,6 +247,19 @@ mod tests {
         let px = p.printer.pixel_size_mm();
         assert!((px[0] * 1000.0 - 14.0).abs() < 0.01, "{px:?}");
         assert!((px[1] * 1000.0 - 19.0).abs() < 0.01, "{px:?}");
+    }
+
+    #[test]
+    fn config_dir_prefers_orsa_then_mslicer() {
+        let base = std::env::temp_dir().join(format!("orsa-profile-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(config_dir_in(&base), base.join("ORSA"));
+        std::fs::create_dir_all(base.join("mslicer")).unwrap();
+        assert_eq!(config_dir_in(&base), base.join("mslicer"));
+        std::fs::create_dir_all(base.join("ORSA")).unwrap();
+        assert_eq!(config_dir_in(&base), base.join("ORSA"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
