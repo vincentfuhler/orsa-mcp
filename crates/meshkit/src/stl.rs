@@ -8,7 +8,18 @@ pub fn read(path: impl AsRef<Path>) -> Result<Mesh> {
     parse(&data)
 }
 
+/// Wie [`read`]; dazu je Dreieck der Datei sein Index im Netz (`None`: entartet, entfernt).
+pub fn read_with_face_map(path: impl AsRef<Path>) -> Result<(Mesh, Vec<Option<u32>>)> {
+    let path = path.as_ref();
+    let data = fs::read(path).with_context(|| format!("STL lesen: {}", path.display()))?;
+    parse_with_face_map(&data)
+}
+
 pub fn parse(data: &[u8]) -> Result<Mesh> {
+    parse_with_face_map(data).map(|(m, _)| m)
+}
+
+fn parse_with_face_map(data: &[u8]) -> Result<(Mesh, Vec<Option<u32>>)> {
     let is_binary = data.len() >= 84 && {
         let n = u32::from_le_bytes(data[80..84].try_into().unwrap()) as usize;
         84 + n * 50 == data.len()
@@ -18,11 +29,11 @@ pub fn parse(data: &[u8]) -> Result<Mesh> {
     } else {
         parse_ascii(std::str::from_utf8(data).context("STL weder binär noch ASCII")?)?
     };
-    m.weld();
+    let face_map = m.weld_map();
     if m.faces.is_empty() {
         bail!("STL enthält keine Dreiecke");
     }
-    Ok(m)
+    Ok((m, face_map))
 }
 
 fn parse_binary(data: &[u8]) -> Result<Mesh> {
@@ -96,5 +107,20 @@ mod tests {
         assert_eq!(r.vertices.len(), 8);
         assert_eq!(r.faces.len(), 12);
         assert!((r.volume() - 125.0).abs() < 1e-3);
+    }
+
+    /// Entartete Dreiecke fallen weg; die Zuordnung Datei → Netz bleibt erhalten.
+    #[test]
+    fn face_map_skips_degenerate() {
+        let mut m = cuboid(V3::zeros(), V3::repeat(5.0));
+        m.faces.insert(1, [0, 0, 1]);
+        let path = std::env::temp_dir().join(format!("meshkit_stl_map_{}.stl", std::process::id()));
+        write_binary(&path, &m).unwrap();
+        let (r, map) = read_with_face_map(&path).unwrap();
+        assert_eq!(r.faces.len(), 12);
+        assert_eq!(map.len(), 13);
+        assert_eq!(&map[..3], &[Some(0), None, Some(1)]);
+        assert_eq!(map[12], Some(11));
+        let _ = std::fs::remove_file(&path);
     }
 }

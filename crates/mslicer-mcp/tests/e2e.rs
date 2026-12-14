@@ -100,6 +100,8 @@ fn tools_listed() {
             "load_mesh",
             "mslicer_models",
             "mslicer_resins",
+            "mslicer_visible_faces",
+            "pick_visible_faces",
             "render",
             "select_resin",
             "slice",

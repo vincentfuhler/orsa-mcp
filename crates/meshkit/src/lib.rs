@@ -196,6 +196,12 @@ impl Mesh {
 
     /// Verschmilzt identische Vertices (z. B. nach STL-Import).
     pub fn weld(&mut self) {
+        self.weld_map();
+    }
+
+    /// Wie [`Self::weld`]; liefert je ursprünglichem Dreieck seinen neuen Index (`None`:
+    /// entartet und entfernt).
+    pub fn weld_map(&mut self) -> Vec<Option<u32>> {
         let mut map: HashMap<[u32; 3], u32> = HashMap::new();
         let mut verts = Vec::new();
         let mut remap = Vec::with_capacity(self.vertices.len());
@@ -208,12 +214,20 @@ impl Mesh {
             remap.push(id);
         }
         self.vertices = verts;
-        self.faces = self
+        let mut faces = Vec::with_capacity(self.faces.len());
+        let face_map = self
             .faces
             .iter()
-            .map(|f| [remap[f[0] as usize], remap[f[1] as usize], remap[f[2] as usize]])
-            .filter(|f| f[0] != f[1] && f[1] != f[2] && f[0] != f[2])
+            .map(|f| {
+                let f = [remap[f[0] as usize], remap[f[1] as usize], remap[f[2] as usize]];
+                (f[0] != f[1] && f[1] != f[2] && f[0] != f[2]).then(|| {
+                    faces.push(f);
+                    (faces.len() - 1) as u32
+                })
+            })
             .collect();
+        self.faces = faces;
+        face_map
     }
 }
 

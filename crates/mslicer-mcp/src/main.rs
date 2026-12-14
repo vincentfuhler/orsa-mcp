@@ -82,6 +82,21 @@ struct LoadFromMslicerArgs {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct PickFacesArgs {
+    /// Optional: kurze Frage über dem Knopf (Standard: „Klicke auf die Flächen, die schön werden
+    /// sollen …“).
+    question: Option<String>,
+    /// Modellname in mslicer; Standard: das mit load_from_mslicer geladene bzw. ausgewählte Modell.
+    name: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct VisibleFacesArgs {
+    /// Modellname in mslicer; Standard: das mit load_from_mslicer geladene bzw. ausgewählte Modell.
+    name: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct SelectResinArgs {
     /// Kennung (`id` aus `mslicer_resins`) oder Anzeigename des Harzprofils.
     name: String,
@@ -256,6 +271,13 @@ fn loaded(i: &MeshInfo) -> Push {
         if i.warnings.is_empty() { String::new() } else { format!(" – {} Warnung(en)", i.warnings.len()) }))
 }
 
+/// Modellname für Anfragen an mslicer: angegeben, sonst das mit load_from_mslicer geladene.
+fn mslicer_name(name: Option<String>, s: &Session) -> Option<String> {
+    name.map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .or_else(|| s.mslicer.as_ref().map(|m| m.name.clone()))
+}
+
 /// `tip`-Befehl für `ask_choice`.
 fn choice_tip(a: AskChoiceArgs) -> anyhow::Result<Value> {
     let question = a.question.trim();
@@ -306,10 +328,65 @@ zurück). Ergebnis wie load_mesh.")]
                         cmd["name"] = json!(name);
                     }
                     let v = live.request(cmd)?;
-                    let path = v["path"].as_str().ok_or_else(|| anyhow::anyhow!("mslicer lieferte keinen Pfad: {v}"))?;
-                    s.load_mesh(path, None, a.cosmetic)
+                    s.load_from_mslicer(&v, a.cosmetic)
                 },
                 |_, i| loaded(i),
+            )
+            .await,
+        )
+    }
+
+    #[tool(description = "Sichtflächen vom Nutzer per Klick wählen lassen – IMMER statt in Worten nach „schönen \
+Seiten“ zu fragen. Zeigt in mslicer den Block „Sichtflächen wählen“ mit Knopf „In der 3D-Ansicht wählen“; der \
+Nutzer klickt die Flächen an und bestätigt mit „Fertig“. Kehrt sofort zurück: danach den Zug OHNE weiteren Text \
+beenden. Die Antwort kommt als Chat-Nachricht („2 Sichtflächen gewählt (vorne, oben)“); dann \
+mslicer_visible_faces aufrufen (übernimmt sie in die Sitzung).")]
+    async fn pick_visible_faces(&self, Parameters(a): Parameters<PickFacesArgs>) -> Result<CallToolResult, McpError> {
+        let r = self
+            .with_live(
+                "pick_visible_faces",
+                move |s, live| {
+                    let mut cmd = json!({"cmd": "pick_visible_faces"});
+                    if let Some(q) = a.question.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+                        cmd["question"] = json!(q);
+                    }
+                    if let Some(name) = mslicer_name(a.name, s) {
+                        cmd["name"] = json!(name);
+                    }
+                    live.request(cmd)
+                },
+                |_, v| Push::status(format!("Sichtflächen-Wahl für „{}“ angefragt", v["model"].as_str().unwrap_or("Modell"))),
+            )
+            .await;
+        match r {
+            Ok(_) => Ok(CallToolResult::success(vec![ContentBlock::text(
+                "Wahl gestartet – der Nutzer klickt die Flächen in mslicer an. Zug jetzt ohne weiteren Text beenden; \
+danach mslicer_visible_faces aufrufen.",
+            )])),
+            Err(e) => json::<()>(Err(e)),
+        }
+    }
+
+    #[tool(description = "In mslicer gewählte Sichtflächen lesen und in die Sitzung übernehmen (dann meiden \
+analyze, suggest_orientations und generate_supports sie: keine Kontakte, Narben hoch gewichtet). Je Fläche: \
+Richtung (oben, vorne, …), mittlere Normale im Modell- und Analyse-Rahmen, Fläche, Dreiecks-Indizes. \
+load_from_mslicer übernimmt vorhandene Sichtflächen automatisch.")]
+    async fn mslicer_visible_faces(&self, Parameters(a): Parameters<VisibleFacesArgs>) -> Result<CallToolResult, McpError> {
+        json(
+            self.with_live(
+                "mslicer_visible_faces",
+                move |s, live| {
+                    let mut cmd = json!({"cmd": "visible_faces"});
+                    if let Some(name) = mslicer_name(a.name, s) {
+                        cmd["name"] = json!(name);
+                    }
+                    let v = live.request(cmd)?;
+                    Ok(s.apply_visible_faces(&v))
+                },
+                |_, r| {
+                    let state = if r.applied { "übernommen" } else { "nicht übernommen" };
+                    Push::status(format!("{} Sichtfläche(n) aus mslicer {state}", r.regions.len())).with_cards()
+                },
             )
             .await,
         )
@@ -500,7 +577,7 @@ live im mslicer-Fenster, inkl. Protokoll unten rechts.")]
     router = self.tool_router,
     name = "mslicer-ai",
     version = "0.1.0",
-    instructions = "Resin-Slicer-Werkzeuge (mslicer-ai). Ablauf: load_from_mslicer (Modell aus mslicer; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) -> generate_supports -> render (Overlays pruefen) -> edit_supports -> slice. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie mslicer). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
+    instructions = "Resin-Slicer-Werkzeuge (mslicer-ai). Ablauf: load_from_mslicer (Modell aus mslicer; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) -> generate_supports -> render (Overlays pruefen) -> edit_supports -> slice. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie mslicer). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
 )]
 impl ServerHandler for Server {}
 
@@ -612,6 +689,89 @@ mod tests {
             .find(|c| c["cmd"] == "tip")
             .expect("tip");
         assert_eq!(tip["options"], json!(["Oben", "Vorne"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sichtflächen aus mslicer: load_from_mslicer übernimmt gespeicherte, die Live-Szene verweist
+    /// per `replaces` auf das Original, pick_visible_faces fragt das geladene Modell an,
+    /// mslicer_visible_faces übernimmt die Wahl (analyze sieht sie) – nur, wenn das Modell passt.
+    #[tokio::test]
+    async fn visible_faces_from_mslicer() {
+        let dir = std::env::temp_dir().join(format!("mslicer-mcp-faces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stl = dir.join("Würfel.stl");
+        let cube = meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::repeat(10.0));
+        let bottom: Vec<u32> = (0..cube.faces.len() as u32).filter(|&i| cube.normal(i as usize).z < -0.9).collect();
+        let top: Vec<u32> = (0..cube.faces.len() as u32).filter(|&i| cube.normal(i as usize).z > 0.9).collect();
+        assert_eq!((bottom.len(), top.len()), (2, 2));
+        meshkit::stl::write_binary(&stl, &cube).unwrap();
+        let path = stl.display().to_string();
+        let (bottom2, top2) = (bottom.clone(), top.clone());
+        let (port, rx) = live::tests::fake_gui_with(move |v| match v["cmd"].as_str().unwrap() {
+            "export_model" => format!(
+                "ok {}",
+                json!({"path": path, "name": "Würfel", "triangles": 12, "id": 7, "visible_faces": [top2]})
+            ),
+            "pick_visible_faces" => format!("ok {}", json!({"model": v["name"], "id": 7, "regions": 1})),
+            "visible_faces" if v["name"] == "Würfel" => format!(
+                "ok {}",
+                json!({"name": "Würfel", "id": 7, "triangles": 12, "picking": false,
+                       "regions": [{"faces": bottom2, "side": "unten", "normal": [0, 0, -1], "area_mm2": 100}]})
+            ),
+            "visible_faces" => format!(
+                "ok {}",
+                json!({"name": "Anderes", "id": 8, "triangles": 12, "picking": true,
+                       "regions": [{"faces": [0], "side": "vorne", "normal": [0, -1, 0], "area_mm2": 50}]})
+            ),
+            _ => "ok".into(),
+        });
+        let server = Server {
+            state: Arc::new(Mutex::new(State { s: Session::default(), live: LiveLink::new(false, port, None) })),
+            tool_router: Server::tool_router(),
+        };
+        let r = server.load_from_mslicer(Parameters(LoadFromMslicerArgs { name: None, cosmetic: None })).await.unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        {
+            let g = server.state.lock().unwrap();
+            assert_eq!(g.s.picked, vec![top.clone()], "gespeicherte Sichtflächen übernommen");
+            assert!(g.s.mesh_info.as_ref().unwrap().visible_faces.is_some());
+            let (_, scene) = g.s.live_scene().unwrap();
+            assert_eq!(scene.objects[0].replaces, Some(7), "Original statt Kopie");
+        }
+
+        let r = server
+            .pick_visible_faces(Parameters(PickFacesArgs { question: Some("Welche Seiten?".into()), name: None }))
+            .await
+            .unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        let pick = std::iter::from_fn(|| rx.recv_timeout(std::time::Duration::from_secs(2)).ok())
+            .find(|c| c["cmd"] == "pick_visible_faces")
+            .expect("pick_visible_faces");
+        assert_eq!(pick["name"], "Würfel");
+        assert_eq!(pick["question"], "Welche Seiten?");
+
+        let r = server.mslicer_visible_faces(Parameters(VisibleFacesArgs { name: None })).await.unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        {
+            let mut g = server.state.lock().unwrap();
+            assert_eq!(g.s.picked, vec![bottom.clone()]);
+            let a = g.s.analyze(Some([0.0; 3]), None, None).unwrap();
+            assert!((a.overhang.cosmetic_area_mm2 - 100.0).abs() < 1.0, "{}", a.overhang.cosmetic_area_mm2);
+        }
+        let v = serde_json::to_value(&r.content[0]).unwrap();
+        let text = v["text"].as_str().unwrap_or_default().to_owned();
+        let rep: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(rep["applied"], true);
+        assert_eq!(rep["regions"][0]["side"], "unten");
+        assert_eq!(rep["regions"][0]["normal_analysis"], json!([0.0, 0.0, -1.0]));
+
+        // anderes Modell in mslicer: nur melden, Sitzung bleibt
+        let r = server.mslicer_visible_faces(Parameters(VisibleFacesArgs { name: Some("Anderes".into()) })).await.unwrap();
+        let v = serde_json::to_value(&r.content[0]).unwrap();
+        let rep: Value = serde_json::from_str(v["text"].as_str().unwrap()).unwrap();
+        assert_eq!(rep["applied"], false);
+        assert_eq!(rep["picking"], true);
+        assert_eq!(server.state.lock().unwrap().s.picked, vec![bottom]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

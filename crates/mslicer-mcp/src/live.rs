@@ -16,7 +16,7 @@
 //! Fehler der Live-Ansicht brechen nie ein Tool ab – sie landen in `last_error`.
 //!
 //! Anfragen ([`LiveLink::request`]: `list_models`, `export_model`, `list_resins`, `select_resin`,
-//! Rückfragen per `tip`) gehen auch ohne eingeschaltete Live-Ansicht an eine laufende GUI; die
+//! `visible_faces`, `pick_visible_faces`, Rückfragen per `tip`) gehen auch ohne eingeschaltete Live-Ansicht an eine laufende GUI; die
 //! Antwort `ok <json>` liefert die Nutzlast. Sie starten die GUI nicht.
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -45,6 +45,9 @@ pub struct SceneObject {
     pub color: [f32; 3],
     /// `"model"` | `"supports"` (optional, für die Anzeige in der GUI)
     pub role: Option<&'static str>,
+    /// Modell-ID in mslicer (aus `export_model`): mslicer dreht dann das Original statt eine
+    /// Kopie anzuzeigen
+    pub replaces: Option<u32>,
 }
 
 /// Szene für die Live-Ansicht: Objekte plus optionale Angaben aus der Session
@@ -334,6 +337,9 @@ Sitzung beenden, dann live_view open."
             if let Some(role) = o.role {
                 m["role"] = json!(role);
             }
+            if let Some(id) = o.replaces {
+                m["replaces"] = json!(id);
+            }
             models.push(m);
             files.push(p);
         }
@@ -464,7 +470,7 @@ pub(crate) mod tests {
         l.status_line("Hallo");
         let cube = meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::repeat(5.0));
         let scene = LiveScene {
-            objects: vec![SceneObject { name: "Modell".into(), mesh: cube, color: [0.7, 0.7, 0.7], role: Some("model") }],
+            objects: vec![SceneObject { name: "Modell".into(), mesh: cube, color: [0.7, 0.7, 0.7], role: Some("model"), replaces: Some(7) }],
             rotation_deg: Some([138.0, -33.0, -76.0]),
             supports: Some(44),
         };
@@ -481,6 +487,7 @@ pub(crate) mod tests {
         assert_eq!(b["platform"]["resolution_px"], json!([15120, 6230]));
         assert_eq!(b["models"].as_array().unwrap().len(), 1);
         assert_eq!(b["models"][0]["role"], "model");
+        assert_eq!(b["models"][0]["replaces"], 7);
         assert_eq!(b["rotation_deg"], json!([138.0, -33.0, -76.0]));
         assert_eq!(b["supports"], 44);
     }

@@ -29,6 +29,47 @@ pub struct Session {
     /// Für die Ergebnis-Karten in mslicer (Netz, Lagevorschläge).
     pub mesh_info: Option<MeshInfo>,
     pub suggestions: Option<Vec<Scored>>,
+    /// Herkunft aus mslicer (`load_from_mslicer`): Modell-ID für `replaces`, Name, Zuordnung der
+    /// Dreiecke der exportierten STL zu `mesh`.
+    pub mslicer: Option<MslicerModel>,
+    /// In mslicer per Klick gewählte Sichtflächen (Regionen, Indizes in `mesh`); gelten
+    /// zusätzlich zu `cosmetic` in analyze/suggest/generate/render.
+    pub picked: Vec<Vec<u32>>,
+}
+
+pub struct MslicerModel {
+    pub id: Option<u32>,
+    pub name: String,
+    /// je Dreieck der STL (= Dreieck in mslicer) sein Index in `mesh`
+    pub face_map: Vec<Option<u32>>,
+}
+
+/// Eine Sichtfläche aus mslicer, ausgewertet für Claude.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct VisibleRegion {
+    /// Richtung in Alltagsbegriffen (Modellrahmen, vorne = −Y): oben, unten, vorne, hinten, links, rechts
+    pub side: String,
+    /// Mittlere Normale (flächengewichtet) in Modellkoordinaten
+    pub normal_model: [f32; 3],
+    /// Dieselbe im Analyse-Rahmen (aktuelle Rotation); nur für übernommene Flächen
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal_analysis: Option<[f32; 3]>,
+    pub area_mm2: f32,
+    pub triangles: usize,
+    /// Dreiecks-Indizes (wie in mslicer bzw. der exportierten STL)
+    pub faces: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct VisibleFaces {
+    pub model: String,
+    /// In die Sitzung übernommen (Netz passt): analyze/suggest/generate meiden diese Flächen.
+    pub applied: bool,
+    /// Wahl läuft in mslicer noch (Nutzer hat „Fertig“ noch nicht geklickt).
+    pub picking: bool,
+    pub regions: Vec<VisibleRegion>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -41,6 +82,9 @@ pub struct MeshInfo {
     pub surface_mm2: f32,
     pub topology: EdgeReport,
     pub warnings: Vec<String>,
+    /// Aus mslicer übernommene Sichtflächen (load_from_mslicer)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible_faces: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -58,7 +102,139 @@ impl Session {
     }
 
     pub fn load_mesh(&mut self, path: &str, scale: Option<f32>, cosmetic: Option<Cosmetic>) -> Result<MeshInfo> {
-        let mut m = meshkit::stl::read(path)?;
+        self.load_mesh_mapped(path, scale, cosmetic).map(|(info, _)| info)
+    }
+
+    /// Modell aus mslicer (Antwort von `export_model`): wie [`Self::load_mesh`], merkt Modell-ID und
+    /// Namen (die Live-Szene dreht dann das Original statt einer Kopie) und übernimmt dort
+    /// gespeicherte Sichtflächen.
+    pub fn load_from_mslicer(&mut self, export: &serde_json::Value, cosmetic: Option<Cosmetic>) -> Result<MeshInfo> {
+        let path = export["path"].as_str().ok_or_else(|| anyhow!("mslicer lieferte keinen Pfad: {export}"))?;
+        let (mut info, face_map) = self.load_mesh_mapped(path, None, cosmetic)?;
+        let name = export["name"].as_str().unwrap_or("Modell").to_owned();
+        let id = export["id"].as_u64().and_then(|i| u32::try_from(i).ok());
+        self.mslicer = Some(MslicerModel { id, name, face_map });
+        let regions: Vec<Vec<u32>> = serde_json::from_value(export["visible_faces"].clone()).unwrap_or_default();
+        if !regions.is_empty() {
+            let n = self.set_picked(&regions);
+            info.visible_faces = Some(format!("{n} Sichtfläche(n) aus mslicer übernommen"));
+        }
+        self.mesh_info = Some(info.clone());
+        Ok(info)
+    }
+
+    /// Übernimmt Sichtflächen aus mslicer (Dreiecks-Indizes der exportierten STL); liefert die
+    /// Zahl der übernommenen Regionen.
+    pub fn set_picked(&mut self, regions: &[Vec<u32>]) -> usize {
+        self.picked = regions.iter().map(|r| self.map_faces(r)).filter(|r| !r.is_empty()).collect();
+        self.analysis = None;
+        self.picked.len()
+    }
+
+    /// Dreiecks-Indizes aus mslicer (STL-Reihenfolge) → Indizes in `mesh`, sortiert.
+    fn map_faces(&self, faces: &[u32]) -> Vec<u32> {
+        let map = self.mslicer.as_ref().map(|m| &m.face_map);
+        let n_faces = self.mesh.as_ref().map_or(0, |m| m.faces.len());
+        let mut v: Vec<u32> = faces
+            .iter()
+            .filter_map(|&f| match map {
+                Some(map) => map.get(f as usize).copied().flatten(),
+                None => Some(f),
+            })
+            .filter(|&f| (f as usize) < n_faces)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Antwort von `visible_faces` (mslicer) auswerten: Passt sie zum geladenen Modell (gleiche
+    /// ID bzw. Name und Dreieckszahl), werden die Flächen übernommen und im Modell- und
+    /// Analyse-Rahmen beschrieben; sonst nur gemeldet.
+    pub fn apply_visible_faces(&mut self, v: &serde_json::Value) -> VisibleFaces {
+        let model = v["name"].as_str().unwrap_or("Modell").to_owned();
+        let picking = v["picking"].as_bool().unwrap_or(false);
+        let empty = Vec::new();
+        let raw = v["regions"].as_array().unwrap_or(&empty);
+        let regions: Vec<Vec<u32>> =
+            raw.iter().map(|r| serde_json::from_value(r["faces"].clone()).unwrap_or_default()).collect();
+        let same = self.mslicer.as_ref().is_some_and(|m| {
+            let id_ok = match m.id {
+                Some(id) => v["id"].as_u64() == Some(id as u64),
+                None => m.name == model,
+            };
+            id_ok && v["triangles"].as_u64() == Some(m.face_map.len() as u64)
+        });
+        let mut notes = Vec::new();
+        let out: Vec<VisibleRegion> = if same {
+            self.set_picked(&regions);
+            regions
+                .iter()
+                .filter_map(|r| {
+                    let mapped = self.map_faces(r);
+                    (!mapped.is_empty()).then(|| self.describe_region(r, &mapped)).flatten()
+                })
+                .collect()
+        } else {
+            notes.push(format!(
+                "Nicht in die Sitzung übernommen: „{model}“ ist nicht das geladene Modell (oder es wurde geändert) – \
+zuerst load_from_mslicer"
+            ));
+            raw.iter()
+                .zip(&regions)
+                .map(|(r, faces)| {
+                    let n: [f32; 3] = serde_json::from_value(r["normal"].clone()).unwrap_or_default();
+                    VisibleRegion {
+                        side: side_label(&V3::from(n)).into(),
+                        normal_model: n,
+                        normal_analysis: None,
+                        area_mm2: r["area_mm2"].as_f64().unwrap_or(0.0) as f32,
+                        triangles: faces.len(),
+                        faces: faces.clone(),
+                    }
+                })
+                .collect()
+        };
+        if picking {
+            notes.push("Wahl läuft in mslicer noch – nach „Fertig“ erneut abfragen".into());
+        } else if out.is_empty() {
+            notes.push("Keine Sichtflächen gewählt".into());
+        }
+        VisibleFaces { model, applied: same, picking, regions: out, notes }
+    }
+
+    /// Sichtflächen für Analyse/Stützen: `cosmetic` plus die in mslicer gewählten Flächen.
+    pub fn effective_cosmetic(&self) -> Cosmetic {
+        let mut c = self.cosmetic.clone();
+        c.faces.extend(self.picked.iter().flatten());
+        c
+    }
+
+    /// Region (Indizes in `mesh`) als Bericht: Richtung, Normale (Modell- und Analyse-Rahmen), Fläche.
+    pub fn describe_region(&self, faces_stl: &[u32], faces: &[u32]) -> Option<VisibleRegion> {
+        let m = self.mesh.as_ref()?;
+        let mut sum = V3::zeros();
+        let mut area = 0.0;
+        for &f in faces {
+            let n = m.raw_normal(f as usize);
+            sum += n;
+            area += m.face_area(f as usize);
+        }
+        let n = sum.try_normalize(1e-12).unwrap_or_else(V3::zeros);
+        let na = meshkit::rotation_from_deg(self.rotation) * n;
+        let r3 = |x: f32| (x * 1000.0).round() / 1000.0;
+        Some(VisibleRegion {
+            side: side_label(&n).into(),
+            normal_model: [r3(n.x), r3(n.y), r3(n.z)],
+            normal_analysis: Some([r3(na.x), r3(na.y), r3(na.z)]),
+            area_mm2: (area * 10.0).round() / 10.0,
+            triangles: faces.len(),
+            faces: faces_stl.to_vec(),
+        })
+    }
+
+    fn load_mesh_mapped(&mut self, path: &str, scale: Option<f32>, cosmetic: Option<Cosmetic>) -> Result<(MeshInfo, Vec<Option<u32>>)> {
+        let (mut m, face_map) = meshkit::stl::read_with_face_map(path)?;
         if let Some(s) = scale {
             m.scale(s);
         }
@@ -95,9 +271,10 @@ impl Session {
             surface_mm2: m.surface_area(),
             topology: topo,
             warnings: w,
+            visible_faces: None,
         };
         *self = Session { path: Some(path.into()), mesh: Some(m), cosmetic: cosmetic.unwrap_or_default(), mesh_info: Some(info.clone()), ..Default::default() };
-        Ok(info)
+        Ok((info, face_map))
     }
 
     pub fn analyze(&mut self, rot: Option<[f32; 3]>, params: Option<AnalysisParams>, cosmetic: Option<Cosmetic>) -> Result<Analysis> {
@@ -109,7 +286,7 @@ impl Session {
             self.supports = None;
             self.support_report = None;
         }
-        let a = analyze::analyze(self.mesh()?, rot, &params.unwrap_or_default(), &self.cosmetic);
+        let a = analyze::analyze(self.mesh()?, rot, &params.unwrap_or_default(), &self.effective_cosmetic());
         self.rotation = rot;
         self.analysis = Some(a.clone());
         Ok(a)
@@ -117,11 +294,10 @@ impl Session {
 
     pub fn suggest(&mut self, n: usize, constraints: Option<Constraints>) -> Result<Vec<Scored>> {
         let mut c = constraints.unwrap_or_default();
-        if c.cosmetic.is_empty() {
-            c.cosmetic = self.cosmetic.clone();
-        } else {
+        if !c.cosmetic.is_empty() {
             self.cosmetic = c.cosmetic.clone();
         }
+        c.cosmetic = self.effective_cosmetic();
         let v = orient::suggest(self.mesh()?, n.clamp(1, 20), &c);
         self.suggestions = Some(v.clone());
         Ok(v)
@@ -130,17 +306,18 @@ impl Session {
     pub fn generate_supports(&mut self, rot: Option<[f32; 3]>, params: Option<SupportParams>) -> Result<SupportReport> {
         let rot = rot.unwrap_or(self.rotation);
         self.rotation = rot;
-        let (set, rep) = supportgen::generate(self.mesh()?, rot, &params.unwrap_or_default(), &self.cosmetic);
+        let (set, rep) = supportgen::generate(self.mesh()?, rot, &params.unwrap_or_default(), &self.effective_cosmetic());
         self.supports = Some(set);
         self.support_report = Some(rep.clone());
         Ok(rep)
     }
 
     pub fn edit_supports(&mut self, ops: &[EditOp]) -> Result<SupportReport> {
+        let cosmetic = self.effective_cosmetic();
         let mesh = self.mesh.as_ref().ok_or_else(|| anyhow!("Kein Modell geladen"))?;
         let set = self.supports.as_mut().ok_or_else(|| anyhow!("Keine Stützen – zuerst generate_supports"))?;
         let mut tmp = set.clone();
-        let rep = supportgen::apply_edits(mesh, &mut tmp, ops, &self.cosmetic).map_err(|e| anyhow!(e))?;
+        let rep = supportgen::apply_edits(mesh, &mut tmp, ops, &cosmetic).map_err(|e| anyhow!(e))?;
         *set = tmp; // atomar: bei Fehler bleibt der alte Stand
         self.support_report = Some(rep.clone());
         Ok(rep)
@@ -152,7 +329,7 @@ impl Session {
         let (oriented, _) = model.oriented(self.rotation);
         let crit = self.analysis.as_ref().map(|a| a.overhang.critical_angle_deg).unwrap_or(40.0);
         let ov_mask = analyze::overhang_mask(&oriented, crit, false, 0.05);
-        let cos_mask = self.cosmetic.mask(model);
+        let cos_mask = self.effective_cosmetic().mask(model);
         let show = |o: Option<bool>| o.unwrap_or(true);
         let colors: Vec<[u8; 3]> = (0..oriented.faces.len())
             .map(|i| match (show(ov.overhangs) && ov_mask[i], show(ov.cosmetic) && cos_mask[i]) {
@@ -243,6 +420,8 @@ impl Session {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Modell".into());
         let r = self.rotation;
+        // aus mslicer geladen: das Original dort drehen statt eine Kopie zu zeigen
+        let replaces = self.mslicer.as_ref().and_then(|m| m.id);
         let mut objs = Vec::new();
         let (islands, z_off) = match &self.supports {
             Some(set) => {
@@ -252,12 +431,14 @@ impl Session {
                     mesh: m,
                     color: [0.72, 0.72, 0.78],
                     role: Some("model"),
+                    replaces,
                 });
                 objs.push(SceneObject {
                     name: format!("Stützen + Raft ({})", set.supports.len()),
                     mesh: s,
                     color: [0.15, 0.7, 0.3],
                     role: Some("supports"),
+                    replaces: None,
                 });
                 let isl = self.support_report.as_ref().map(|r| r.unsupported_islands.clone()).unwrap_or_default();
                 (isl, set.model_z_offset())
@@ -268,6 +449,7 @@ impl Session {
                     mesh: oriented,
                     color: [0.72, 0.72, 0.78],
                     role: Some("model"),
+                    replaces,
                 });
                 let isl = self
                     .analysis
@@ -292,6 +474,7 @@ impl Session {
                 mesh: markers,
                 color: [0.95, 0.1, 0.1],
                 role: None,
+                replaces: None,
             });
         }
         let sup = self.supports.as_ref().map(|s| format!(" · {} Stützen", s.supports.len())).unwrap_or_default();
@@ -302,6 +485,20 @@ impl Session {
             supports: self.supports.as_ref().map(|s| s.supports.len()),
         };
         Some((title, scene))
+    }
+}
+
+/// Richtung einer Normale in Alltagsbegriffen (Z oben, vorne = −Y wie die Frontansicht).
+pub fn side_label(n: &V3) -> &'static str {
+    let a = n.abs();
+    if a.z >= a.x && a.z >= a.y {
+        if n.z >= 0.0 { "oben" } else { "unten" }
+    } else if a.y >= a.x {
+        if n.y <= 0.0 { "vorne" } else { "hinten" }
+    } else if n.x >= 0.0 {
+        "rechts"
+    } else {
+        "links"
     }
 }
 
