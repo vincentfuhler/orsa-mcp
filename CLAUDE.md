@@ -17,7 +17,7 @@ Du bist der **Pilot**: wählst Orientierung und Parameter, liest Analyse und Ren
 4. `generate_supports(params)` – Report lesen.
 5. `render(views=[iso, front, bottom])` – visuell prüfen: Stützen grün, Überhänge orange, Sichtflächen blau, Inseln rot.
 6. `edit_supports(ops)` – nur nötige Korrekturen; danach erneut rendern.
-7. `slice(out=".../x.goo")` – ohne `profile` gilt die **Auswahl in mslicer** (Drucker + Harzprofil, dieselben Werte, die der Nutzer sieht). Warnungen im Report lesen (unkalibriertes Harz, Projektwerte weichen vom Profil ab) und weitergeben. Report prüfen (`verified.decoded`, keine leeren Schichten). Ist kein Harz gewählt, den Nutzer bitten, es unter Slicen › Harz zu wählen – nicht auf ein eingebautes Profil ausweichen, ohne zu fragen.
+7. `slice(out=".../x.goo")` – ohne `profile` gilt die **Auswahl in mslicer** (Drucker + Harzprofil, dieselben Werte, die der Nutzer sieht). Warnungen im Report lesen (unkalibriertes Harz, Projektwerte weichen vom Profil ab) und weitergeben. Report prüfen (`verified.decoded`, keine leeren Schichten). Ist kein Harz gewählt, dem Nutzer per `ask_choice` die passenden Profile aus `mslicer_resins` (plus „Wie in mslicer eingestellt“) zur Auswahl geben; `select_resin` nur nach seiner Wahl. Ohne Chat-Knöpfe: bitten, es unter Slicen › Harz zu wählen. Nie ungefragt auf ein eingebautes Profil ausweichen.
 
 ## Kennzahlen-Schwellen (Startwerte – mit echten Drucken kalibrieren)
 | Kennzahl | OK | Handeln | Abbruch / Nutzer fragen |
