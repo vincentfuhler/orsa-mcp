@@ -72,7 +72,7 @@ pub fn orient(s: &Session) -> Option<Value> {
         active = Some(a.rotation_deg);
         let mut b = block(
             format!("Lage A · {}", rot(a.rotation_deg)),
-            "aktiv",
+            if s.preview { "Vorschau" } else { "aktiv" },
             vec![
                 row("Höhe", format!("{} mm", de(a.size_mm[2], 1))),
                 row("Stützfläche", format!("{} mm²", de(a.overhang.area_mm2, 0))),

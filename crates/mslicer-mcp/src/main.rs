@@ -133,6 +133,17 @@ struct AnalyzeArgs {
     rotation_deg: Option<[f32; 3]>,
     params: Option<AnalysisParams>,
     cosmetic: Option<Cosmetic>,
+    /// Lage in mslicer nur als Vorschau zeigen (Original bleibt, bis der Nutzer „Übernehmen“
+    /// klickt). Standard: an, wenn das Modell aus mslicer stammt, die Live-Ansicht läuft und die
+    /// Rotation von der übernommenen abweicht. false = sofort übernehmen (nur auf ausdrücklichen
+    /// Wunsch).
+    preview: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ApplyOrientationArgs {
+    /// true: Vorschau verwerfen (Lage bleibt wie vorher) statt übernehmen.
+    discard: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -432,16 +443,53 @@ kommt als nächste Chat-Nachricht.")]
     }
 
     #[tool(description = "Druckbarkeitsanalyse für eine Rotation: Inseln, Überhangfläche, Saugnäpfe, Harzfallen, \
-geschlossene Hohlräume, Querschnitt/Abzugsfläche je Schicht, Narben auf Sichtflächen. Setzt die aktuelle Rotation.")]
+geschlossene Hohlräume, Querschnitt/Abzugsfläche je Schicht, Narben auf Sichtflächen. Setzt die aktuelle Rotation. \
+Bei einem Modell aus mslicer erscheint eine neue Rotation dort nur als VORSCHAU (Original unverändert, Leiste \
+„Übernehmen“/„Verwerfen“); Stützen erst nach der Übernahme. Ergebnis `preview` sagt, ob es eine Vorschau ist.")]
     async fn analyze(&self, Parameters(a): Parameters<AnalyzeArgs>) -> Result<CallToolResult, McpError> {
+        let r = self
+            .with_live(
+                "analyze",
+                move |s, live| {
+                    let preview = a.preview.unwrap_or_else(|| s.default_preview(a.rotation_deg, live.status().enabled));
+                    s.analyze_with_preview(a.rotation_deg, a.params, a.cosmetic, preview)
+                },
+                |s, a| {
+                    let r = a.rotation_deg;
+                    let prefix = if s.preview { "Vorschau " } else { "" };
+                    Push::scene(format!(
+                        "{prefix}[{:.0}, {:.0}, {:.0}]° → Inseln {}, Überhang {:.0} mm², Saugnäpfe {}, Harzfallen {}, Hohlräume {}, max. Abzug {:.0} mm²",
+                        r[0], r[1], r[2], a.islands.count, a.overhang.area_mm2, a.suction_cups.len(), a.resin_traps.len(),
+                        a.closed_cavities.len(), a.cross_section.max_peel_area_mm2
+                    ))
+                },
+            )
+            .await;
+        // Vorschau-Kennzeichen ins Ergebnis, damit Claude weiß, dass noch nichts übernommen ist
+        let preview = self.state.lock().map(|g| g.s.preview).unwrap_or(false);
+        json(r.map(|a| {
+            let mut v = serde_json::to_value(a).unwrap_or(Value::Null);
+            if preview {
+                v["preview"] = json!(true);
+                v["next"] = json!("Vorschau in mslicer – Zug beenden; der Nutzer klickt „Übernehmen“ oder „Verwerfen“ (kommt als Chat-Nachricht), dann apply_orientation");
+            }
+            v
+        }))
+    }
+
+    #[tool(description = "Lage-Vorschau aus analyze übernehmen (mslicer dreht das Original, legt es auf die Platte, \
+⌘Z-Eintrag) bzw. mit discard:true verwerfen. Aufrufen, wenn der Nutzer zugestimmt hat (Chat-Antwort „Übernehmen …“ \
+oder ausdrücklich im Text); hat er schon in mslicer geklickt, gleicht es nur die Sitzung an. Danach generate_supports.")]
+    async fn apply_orientation(&self, Parameters(a): Parameters<ApplyOrientationArgs>) -> Result<CallToolResult, McpError> {
+        let discard = a.discard.unwrap_or(false);
         json(
-            self.with("analyze", move |s| s.analyze(a.rotation_deg, a.params, a.cosmetic), |_, a| {
-                let r = a.rotation_deg;
-                Push::scene(format!(
-                    "[{:.0}, {:.0}, {:.0}]° → Inseln {}, Überhang {:.0} mm², Saugnäpfe {}, Harzfallen {}, Hohlräume {}, max. Abzug {:.0} mm²",
-                    r[0], r[1], r[2], a.islands.count, a.overhang.area_mm2, a.suction_cups.len(), a.resin_traps.len(),
-                    a.closed_cavities.len(), a.cross_section.max_peel_area_mm2
-                ))
+            self.with_live("apply_orientation", move |s, live| s.resolve_preview(live, discard), |_, o| {
+                let r = o.rotation_deg;
+                if o.discarded {
+                    Push::status(format!("Vorschau verworfen – Lage [{:.0}, {:.0}, {:.0}]°", r[0], r[1], r[2])).with_cards()
+                } else {
+                    Push::scene(format!("Lage übernommen [{:.0}, {:.0}, {:.0}]°", r[0], r[1], r[2]))
+                }
             })
             .await,
         )
@@ -577,7 +625,7 @@ live im mslicer-Fenster, inkl. Protokoll unten rechts.")]
     router = self.tool_router,
     name = "mslicer-ai",
     version = "0.1.0",
-    instructions = "Resin-Slicer-Werkzeuge (mslicer-ai). Ablauf: load_from_mslicer (Modell aus mslicer; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) -> generate_supports -> render (Overlays pruefen) -> edit_supports -> slice. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie mslicer). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
+    instructions = "Resin-Slicer-Werkzeuge (mslicer-ai). Ablauf: load_from_mslicer (Modell aus mslicer; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) (in mslicer nur Vorschau; Nutzer uebernimmt, dann apply_orientation) -> generate_supports -> render (Overlays pruefen) -> edit_supports -> slice. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie mslicer). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
 )]
 impl ServerHandler for Server {}
 

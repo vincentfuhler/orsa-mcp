@@ -92,6 +92,7 @@ fn tools_listed() {
         names,
         [
             "analyze",
+            "apply_orientation",
             "ask_choice",
             "edit_supports",
             "generate_supports",

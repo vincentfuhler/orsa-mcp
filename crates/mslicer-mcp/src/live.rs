@@ -43,11 +43,14 @@ pub struct SceneObject {
     pub name: String,
     pub mesh: Mesh,
     pub color: [f32; 3],
-    /// `"model"` | `"supports"` (optional, für die Anzeige in der GUI)
+    /// `"model"` | `"supports"` | `"marker"` (optional, für die Anzeige in der GUI; Marker sind
+    /// Hinweise, keine Druckobjekte)
     pub role: Option<&'static str>,
     /// Modell-ID in mslicer (aus `export_model`): mslicer dreht dann das Original statt eine
     /// Kopie anzuzeigen
     pub replaces: Option<u32>,
+    /// Markierungspunkte (Rolle `marker`, Druck-Rahmen); mslicer zeigt sie als Punkte
+    pub points: Option<Vec<[f32; 3]>>,
 }
 
 /// Szene für die Live-Ansicht: Objekte plus optionale Angaben aus der Session
@@ -57,6 +60,9 @@ pub struct LiveScene {
     pub objects: Vec<SceneObject>,
     pub rotation_deg: Option<[f32; 3]>,
     pub supports: Option<usize>,
+    /// Nur Vorschau einer vorgeschlagenen Lage: mslicer lässt das Original unverändert, bis der
+    /// Nutzer „Übernehmen“ klickt (bzw. `apply_preview`)
+    pub preview: bool,
 }
 
 pub struct LiveLink {
@@ -340,6 +346,9 @@ Sitzung beenden, dann live_view open."
             if let Some(id) = o.replaces {
                 m["replaces"] = json!(id);
             }
+            if let Some(points) = &o.points {
+                m["points"] = json!(points);
+            }
             models.push(m);
             files.push(p);
         }
@@ -349,6 +358,9 @@ Sitzung beenden, dann live_view open."
         }
         if let Some(n) = scene.supports {
             cmd["supports"] = json!(n);
+        }
+        if scene.preview {
+            cmd["preview"] = json!(true);
         }
         if let Some((res, size)) = self.platform {
             cmd["platform"] = json!({"resolution_px": res, "size_mm": size});
@@ -388,6 +400,11 @@ impl Drop for LiveLink {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Hat mslicer selbst mit `err …` geantwortet (nicht: nicht erreichbar, andere Sitzung)?
+pub fn rejected_by_gui(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Rejected>().is_some_and(|r| !r.busy)
 }
 
 /// Fehlerantwort der GUI (`err …`), im Gegensatz zu Verbindungsfehlern. `busy`: abgelehnt, weil
@@ -470,9 +487,13 @@ pub(crate) mod tests {
         l.status_line("Hallo");
         let cube = meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::repeat(5.0));
         let scene = LiveScene {
-            objects: vec![SceneObject { name: "Modell".into(), mesh: cube, color: [0.7, 0.7, 0.7], role: Some("model"), replaces: Some(7) }],
+            objects: vec![
+                SceneObject { name: "Modell".into(), mesh: cube.clone(), color: [0.7, 0.7, 0.7], role: Some("model"), replaces: Some(7), points: None },
+                SceneObject { name: "Inseln".into(), mesh: cube, color: [0.9, 0.1, 0.1], role: Some("marker"), replaces: None, points: Some(vec![[1.0, 2.0, 3.0]]) },
+            ],
             rotation_deg: Some([138.0, -33.0, -76.0]),
             supports: Some(44),
+            preview: true,
         };
         l.scene("Test", &scene);
         assert!(l.status().last_error.is_none(), "{:?}", l.status());
@@ -485,9 +506,12 @@ pub(crate) mod tests {
         let b = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(b["cmd"], "scene");
         assert_eq!(b["platform"]["resolution_px"], json!([15120, 6230]));
-        assert_eq!(b["models"].as_array().unwrap().len(), 1);
+        assert_eq!(b["models"].as_array().unwrap().len(), 2);
         assert_eq!(b["models"][0]["role"], "model");
         assert_eq!(b["models"][0]["replaces"], 7);
+        assert_eq!(b["models"][1]["role"], "marker");
+        assert_eq!(b["models"][1]["points"], json!([[1.0, 2.0, 3.0]]));
+        assert_eq!(b["preview"], true);
         assert_eq!(b["rotation_deg"], json!([138.0, -33.0, -76.0]));
         assert_eq!(b["supports"], 44);
     }

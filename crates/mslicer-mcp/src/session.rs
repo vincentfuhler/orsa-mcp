@@ -12,7 +12,7 @@ use slice_bridge::SliceReport;
 use std::path::{Path, PathBuf};
 use supportgen::{EditOp, SupportParams, SupportReport, SupportSet};
 
-use crate::live::{LiveScene, SceneObject};
+use crate::live::{LiveLink, LiveScene, SceneObject};
 
 pub const BUILTIN_PROFILES: &[(&str, &str)] =
     &[("elegoo-saturn-4-ultra-16k", include_str!("../../../profiles/elegoo-saturn-4-ultra-16k.toml"))];
@@ -35,6 +35,33 @@ pub struct Session {
     /// In mslicer per Klick gewählte Sichtflächen (Regionen, Indizes in `mesh`); gelten
     /// zusätzlich zu `cosmetic` in analyze/suggest/generate/render.
     pub picked: Vec<Vec<u32>>,
+    /// Die aktuelle Rotation ist in mslicer nur als Vorschau gezeigt (noch nicht übernommen).
+    pub preview: bool,
+    /// Rotation, die das Modell in mslicer hat (zuletzt übernommen; relativ zum Export).
+    pub applied_rotation: [f32; 3],
+    /// Stand vor der Vorschau (für „Verwerfen“).
+    saved: Option<Saved>,
+}
+
+/// Stand vor einer Lage-Vorschau.
+struct Saved {
+    rotation: [f32; 3],
+    analysis: Option<Analysis>,
+    supports: Option<SupportSet>,
+    support_report: Option<SupportReport>,
+}
+
+/// Ergebnis von `apply_orientation`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PreviewOutcome {
+    /// Lage übernommen (Original in mslicer gedreht, auf der Platte)
+    pub applied: bool,
+    /// Vorschau verworfen (Lage wie vorher)
+    pub discarded: bool,
+    /// Rotation, die jetzt gilt
+    pub rotation_deg: [f32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 pub struct MslicerModel {
@@ -277,7 +304,36 @@ zuerst load_from_mslicer"
         Ok((info, face_map))
     }
 
+    /// Analyse ohne Vorschau (Rotation gilt sofort).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn analyze(&mut self, rot: Option<[f32; 3]>, params: Option<AnalysisParams>, cosmetic: Option<Cosmetic>) -> Result<Analysis> {
+        self.analyze_with_preview(rot, params, cosmetic, false)
+    }
+
+    /// Standard für `analyze`: Vorschau, wenn das Modell aus mslicer stammt, die Live-Ansicht
+    /// läuft und die Rotation von der übernommenen abweicht.
+    pub fn default_preview(&self, rot: Option<[f32; 3]>, live: bool) -> bool {
+        live && self.mslicer.as_ref().is_some_and(|m| m.id.is_some()) && rot.unwrap_or(self.rotation) != self.applied_rotation
+    }
+
+    /// Wie [`Self::analyze`]; `preview`: Lage in mslicer nur als Vorschau zeigen (Original bleibt,
+    /// bis der Nutzer übernimmt). Ohne Vorschau gilt die Rotation sofort als übernommen.
+    pub fn analyze_with_preview(
+        &mut self,
+        rot: Option<[f32; 3]>,
+        params: Option<AnalysisParams>,
+        cosmetic: Option<Cosmetic>,
+        preview: bool,
+    ) -> Result<Analysis> {
+        self.mesh()?;
+        if preview && !self.preview {
+            self.saved = Some(Saved {
+                rotation: self.rotation,
+                analysis: self.analysis.clone(),
+                supports: self.supports.clone(),
+                support_report: self.support_report.clone(),
+            });
+        }
         if let Some(c) = cosmetic {
             self.cosmetic = c;
         }
@@ -289,7 +345,59 @@ zuerst load_from_mslicer"
         let a = analyze::analyze(self.mesh()?, rot, &params.unwrap_or_default(), &self.effective_cosmetic());
         self.rotation = rot;
         self.analysis = Some(a.clone());
+        self.preview = preview;
+        if !preview {
+            self.applied_rotation = rot;
+            self.saved = None;
+        }
         Ok(a)
+    }
+
+    /// Vorschau in der Sitzung übernehmen (mslicer hat das Original gedreht).
+    fn accept_preview(&mut self) {
+        self.preview = false;
+        self.applied_rotation = self.rotation;
+        self.saved = None;
+    }
+
+    /// Vorschau in der Sitzung verwerfen: Stand davor (Rotation, Analyse, Stützen) zurück.
+    fn drop_preview(&mut self) {
+        if let Some(saved) = self.saved.take() {
+            self.rotation = saved.rotation;
+            self.analysis = saved.analysis;
+            self.supports = saved.supports;
+            self.support_report = saved.support_report;
+        }
+        self.preview = false;
+    }
+
+    /// `apply_orientation`: Vorschau in mslicer übernehmen bzw. verwerfen und die Sitzung
+    /// angleichen. Hat der Nutzer schon in mslicer geklickt, meldet mslicer das (`already`).
+    pub fn resolve_preview(&mut self, live: &mut LiveLink, discard: bool) -> Result<PreviewOutcome> {
+        let cmd = if discard { "discard_preview" } else { "apply_preview" };
+        let reply = live.request(serde_json::json!({ "cmd": cmd }));
+        let note = match reply {
+            Ok(v) if v["already"] == true => Some("in mslicer bereits übernommen".to_owned()),
+            Ok(_) => None,
+            // mslicer kennt keine offene Vorschau
+            Err(e) if crate::live::rejected_by_gui(&e) => {
+                if !self.preview {
+                    Some("keine Vorschau offen – es gilt die übernommene Lage".to_owned())
+                } else if discard {
+                    Some(format!("{e:#}"))
+                } else {
+                    self.drop_preview();
+                    bail!("{e:#} – vom Nutzer verworfen? Lage nicht übernommen; bei Bedarf analyze erneut (Vorschau)");
+                }
+            }
+            Err(e) => Some(format!("mslicer nicht erreichbar, nur in der Sitzung: {e:#}")),
+        };
+        if discard {
+            self.drop_preview();
+        } else {
+            self.accept_preview();
+        }
+        Ok(PreviewOutcome { applied: !discard, discarded: discard, rotation_deg: self.rotation, note })
     }
 
     pub fn suggest(&mut self, n: usize, constraints: Option<Constraints>) -> Result<Vec<Scored>> {
@@ -304,6 +412,7 @@ zuerst load_from_mslicer"
     }
 
     pub fn generate_supports(&mut self, rot: Option<[f32; 3]>, params: Option<SupportParams>) -> Result<SupportReport> {
+        self.check_applied(rot)?;
         let rot = rot.unwrap_or(self.rotation);
         self.rotation = rot;
         let (set, rep) = supportgen::generate(self.mesh()?, rot, &params.unwrap_or_default(), &self.effective_cosmetic());
@@ -366,7 +475,21 @@ zuerst load_from_mslicer"
         Ok(views.iter().map(|&v| (v, render::png_bytes(&render::render(&scene, v, size.clamp(128, 2048))))).collect())
     }
 
+    /// Stützen/Slicen erst nach Übernahme der Lage: keine offene Vorschau, und bei einem Modell
+    /// aus mslicer keine andere Rotation als die übernommene.
+    fn check_applied(&self, rot: Option<[f32; 3]>) -> Result<()> {
+        if self.preview {
+            bail!("Lage ist erst als Vorschau gezeigt – der Nutzer muss sie in mslicer übernehmen (oder apply_orientation nach seiner Zustimmung)");
+        }
+        let linked = self.mslicer.as_ref().is_some_and(|m| m.id.is_some());
+        if linked && rot.is_some_and(|r| r != self.applied_rotation) {
+            bail!("Neue Lage zuerst mit analyze(rotation_deg) als Vorschau zeigen und übernehmen lassen");
+        }
+        Ok(())
+    }
+
     pub fn slice(&self, profile: &str, out: &str, offset_mm: Option<[f32; 2]>) -> Result<SliceReport> {
+        self.check_applied(None)?;
         let (prof, notes) = load_profile_with_notes(profile)?;
         let model = self.mesh()?;
         let (oriented, _) = model.oriented(self.rotation);
@@ -432,6 +555,7 @@ impl Session {
                     color: [0.72, 0.72, 0.78],
                     role: Some("model"),
                     replaces,
+                    points: None,
                 });
                 objs.push(SceneObject {
                     name: format!("Stützen + Raft ({})", set.supports.len()),
@@ -439,6 +563,7 @@ impl Session {
                     color: [0.15, 0.7, 0.3],
                     role: Some("supports"),
                     replaces: None,
+                    points: None,
                 });
                 let isl = self.support_report.as_ref().map(|r| r.unsupported_islands.clone()).unwrap_or_default();
                 (isl, set.model_z_offset())
@@ -450,6 +575,7 @@ impl Session {
                     color: [0.72, 0.72, 0.78],
                     role: Some("model"),
                     replaces,
+                    points: None,
                 });
                 let isl = self
                     .analysis
@@ -461,28 +587,29 @@ impl Session {
             }
         };
         if !islands.is_empty() {
+            // Hinweis, kein Druckobjekt: mslicer zeigt die Punkte (ältere Versionen die Kugeln)
+            let points: Vec<[f32; 3]> = islands.iter().map(|i| [i.anchor_mm[0], i.anchor_mm[1], i.z_mm + z_off]).collect();
             let mut markers = Mesh::default();
-            for i in &islands {
-                markers.append(&meshkit::primitives::sphere(
-                    V3::new(i.anchor_mm[0], i.anchor_mm[1], i.z_mm + z_off),
-                    0.8,
-                    16,
-                ));
+            for p in &points {
+                markers.append(&meshkit::primitives::sphere(V3::new(p[0], p[1], p[2]), 0.8, 16));
             }
             objs.push(SceneObject {
-                name: format!("Inseln ({}) – Marker, nicht drucken", islands.len()),
+                name: format!("Inseln ohne Halt ({})", islands.len()),
                 mesh: markers,
                 color: [0.95, 0.1, 0.1],
-                role: None,
+                role: Some("marker"),
                 replaces: None,
+                points: Some(points),
             });
         }
         let sup = self.supports.as_ref().map(|s| format!(" · {} Stützen", s.supports.len())).unwrap_or_default();
-        let title = format!("{name} · Rotation [{:.0}, {:.0}, {:.0}]°{sup}", r[0], r[1], r[2]);
+        let prefix = if self.preview { "Vorschau · " } else { "" };
+        let title = format!("{prefix}{name} · Rotation [{:.0}, {:.0}, {:.0}]°{sup}", r[0], r[1], r[2]);
         let scene = LiveScene {
             objects: objs,
             rotation_deg: Some(r),
             supports: self.supports.as_ref().map(|s| s.supports.len()),
+            preview: self.preview,
         };
         Some((title, scene))
     }
@@ -554,6 +681,56 @@ mod tests {
         let rep = s.slice("elegoo-saturn-4-ultra-16k", out.to_str().unwrap(), None).unwrap();
         assert!(rep.verified.decoded && rep.verified.first_empty_layer.is_none(), "{rep:?}");
         assert!(rep.height_mm > 25.0 + 5.0);
+    }
+
+    /// Lage-Vorschau (Modell aus mslicer): Stützen/Slicen erst nach Übernahme; Verwerfen stellt
+    /// den Stand davor wieder her; lehnt mslicer ab (verworfen), wird nichts übernommen.
+    #[test]
+    fn preview_then_discard_or_apply() {
+        let (port, rx) = crate::live::tests::fake_gui_with(|v| match v["cmd"].as_str().unwrap() {
+            "apply_preview" => r#"ok {"applied":true,"rotation_deg":[90,0,0]}"#.into(),
+            "discard_preview" => r#"ok {"discarded":true}"#.into(),
+            _ => "ok".into(),
+        });
+        let mut live = LiveLink::new(true, port, None);
+        let mut s = Session::default();
+        s.load_mesh(&stl("island_hook"), None, None).unwrap();
+        s.mslicer = Some(MslicerModel { id: Some(3), name: "Hook".into(), face_map: Vec::new() });
+        s.analyze(Some([0.0; 3]), None, None).unwrap();
+        let before = s.generate_supports(None, None).unwrap().count;
+        assert!(s.default_preview(Some([90.0, 0.0, 0.0]), true));
+        assert!(!s.default_preview(Some([90.0, 0.0, 0.0]), false), "ohne Live-Ansicht keine Vorschau");
+        assert!(!s.default_preview(Some([0.0; 3]), true), "übernommene Lage");
+
+        s.analyze_with_preview(Some([90.0, 0.0, 0.0]), None, None, true).unwrap();
+        assert!(s.preview && s.supports.is_none());
+        let (title, scene) = s.live_scene().unwrap();
+        assert!(scene.preview && title.starts_with("Vorschau"), "{title}");
+        assert!(scene.objects.iter().all(|o| o.role != Some("supports")));
+        assert!(s.generate_supports(None, None).is_err());
+        assert!(s.slice("elegoo-saturn-4-ultra-16k", "/tmp/x.goo", None).is_err());
+
+        let o = s.resolve_preview(&mut live, true).unwrap();
+        assert!(o.discarded && !s.preview && s.rotation == [0.0; 3]);
+        assert_eq!(s.supports.as_ref().map(|x| x.supports.len()), Some(before));
+
+        s.analyze_with_preview(Some([90.0, 0.0, 0.0]), None, None, true).unwrap();
+        let o = s.resolve_preview(&mut live, false).unwrap();
+        assert!(o.applied && o.note.is_none() && s.applied_rotation == [90.0, 0.0, 0.0]);
+        assert!(s.generate_supports(None, None).is_ok());
+        assert!(s.generate_supports(Some([0.0; 3]), None).is_err(), "andere Lage nur über Vorschau");
+        // nichts offen: freundlich, keine Änderung
+        let cmds: Vec<String> = rx.try_iter().map(|v| v["cmd"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(cmds, ["hello", "discard_preview", "apply_preview"]);
+
+        // in mslicer schon verworfen → nicht übernehmen, Sitzung zurück
+        let (port, _rx) = crate::live::tests::fake_gui_with(|_| "err Keine Lage-Vorschau offen".into());
+        let mut live = LiveLink::new(true, port, None);
+        s.analyze_with_preview(Some([0.0, 90.0, 0.0]), None, None, true).unwrap();
+        assert!(s.resolve_preview(&mut live, false).is_err());
+        assert!(!s.preview && s.rotation == [90.0, 0.0, 0.0]);
+        let o = s.resolve_preview(&mut live, false).unwrap();
+        assert!(o.note.is_some_and(|n| n.contains("keine Vorschau")));
     }
 
     #[test]
