@@ -7,6 +7,7 @@
 //! Zahlen deutsch: Dezimalkomma, Tausenderpunkt ab 1.000 („10.360 mm²“, „2.179“).
 
 use serde_json::{Value, json};
+use supportgen::risk::RiskKind;
 
 use crate::session::Session;
 
@@ -147,7 +148,8 @@ pub fn orient(s: &Session) -> Option<Value> {
 /// Reiter Stützen: „Halt“ – immer in dieser Reihenfolge und mit denselben Bezeichnungen wie
 /// die Halt-Karte von ORSA (`interface/cards.rs`, `supports_result`):
 /// 1. „Stützen“: Anzahl, davon selbst gesetzt, längste Stütze, auf dem Modell, Inseln, Sichtflächen;
-/// 2. „Risiken“: Tag + Top-3 in Alltagssprache (Texte der Engine);
+/// 2. „Risiken“: Tag + Top-3 in Alltagssprache (Texte und Auswahl der Engine,
+///    `RiskMap::summary_de` – Stützen- und Analyse-Risiken wie Saugnapf, Hohlraum, Harzfalle);
 /// 3. „Details“ (zugeklappt): Halt-Quote, Gesamthöhe, Raft, Kräfte, übrige Hinweise.
 ///
 /// Jede Kennzahl genau einmal; Hinweise des Reports, die schon als Zeile dastehen, entfallen.
@@ -171,10 +173,13 @@ pub fn supports(s: &Session) -> Option<Value> {
     let mut blocks = vec![block("Stützen", "", rows)];
 
     let mut hold_shown = false;
+    let mut kinds_shown = Vec::new();
     if let Some(m) = &s.risks {
-        // Texte zentral aus der Engine (dieselben wie in der Halt-Karte von ORSA)
-        let shown = m.top(3).len();
-        hold_shown = m.top(3).iter().any(|z| z.kind == supportgen::risk::RiskKind::Hold);
+        // Texte und Auswahl zentral aus der Engine (dieselben wie in der Halt-Karte von ORSA)
+        let zones = m.shown(3);
+        let shown = zones.len();
+        kinds_shown = zones.iter().map(|z| z.kind).collect();
+        hold_shown = kinds_shown.contains(&RiskKind::Hold);
         let rows: Vec<Value> = (m.summary_de(3).into_iter().enumerate())
             .map(|(i, [a, b])| if i < shown { row_tone(&a, b, true) } else { row(&a, b) })
             .collect();
@@ -191,18 +196,22 @@ pub fn supports(s: &Session) -> Option<Value> {
     if let Some([x, y]) = r.raft_size_mm {
         details.push(row("Raft", format!("{} × {} mm", de(x, 0), de(y, 0))));
     }
-    if let Some(a) = &s.analysis {
-        let suction: f32 = a.suction_cups.iter().map(|p| p.max_area_mm2).fold(0.0, f32::max);
-        details.push(row_tone(
-            "Saugnäpfe",
-            if a.suction_cups.is_empty() { "keine".into() } else { format!("{} mm²", de(suction, 0)) },
-            suction >= 10.0,
-        ));
-        details.push(row_tone(
-            "Max. Abzugsfläche",
-            format!("{} mm²", de(a.cross_section.max_peel_area_mm2, 0)),
-            a.cross_section.max_peel_area_mm2 >= 1500.0,
-        ));
+    // Werte der Analyse der Risikokarte (gleiche Lage wie die Stützen); steht die Kennzahl schon
+    // unter „Risiken“, nicht noch einmal
+    if let (Some(a), Some(m)) = (s.risk_analysis(), &s.risks) {
+        let th = &m.thresholds;
+        if !kinds_shown.contains(&RiskKind::SuctionCup) {
+            let suction: f32 = a.suction_cups.iter().map(|p| p.max_area_mm2).fold(0.0, f32::max);
+            details.push(row_tone(
+                "Saugnäpfe",
+                if a.suction_cups.is_empty() { "keine".into() } else { format!("{} mm²", de(suction, 0)) },
+                suction >= th.suction_cup_mm2[0],
+            ));
+        }
+        if !kinds_shown.contains(&RiskKind::PeelArea) {
+            let peel = a.cross_section.max_peel_area_mm2;
+            details.push(row_tone("Max. Abzugsfläche", format!("{} mm²", de(peel, 0)), peel >= th.peel_area_mm2[0]));
+        }
     }
     details.extend(r.warnings.iter().filter_map(|w| plain_warning(w)).map(|w| row_tone(&w, "", true)));
     blocks.push(collapsed("Details", details));
@@ -250,7 +259,7 @@ mod tests {
         let mut s = Session::default();
         let m = testmodels::island_hook();
         let (set, rep) = supportgen::generate(&m, [0.0; 3], &Default::default(), &Default::default());
-        let risks = supportgen::risks(&m, &set, &rep, &Default::default());
+        let risks = supportgen::risks_full(&m, &set, &rep, &Default::default());
         s.mesh = Some(m);
         (s.supports, s.support_report, s.risks) = (Some(set), Some(rep), Some(risks.clone()));
         let c = supports(&s).unwrap();
@@ -268,11 +277,40 @@ mod tests {
         // ohne Risiken: „Keine Risiken erkannt · unkalibriert“, keine Zeilen
         let m = testmodels::cube();
         let (set, rep) = supportgen::generate(&m, [0.0; 3], &Default::default(), &Default::default());
-        s.risks = Some(supportgen::risks(&m, &set, &rep, &Default::default()));
+        s.risks = Some(supportgen::risks_full(&m, &set, &rep, &Default::default()));
         (s.supports, s.support_report) = (Some(set), Some(rep));
         let c = supports(&s).unwrap();
         assert_eq!(c["blocks"][1]["tag"], "Keine Risiken erkannt · unkalibriert");
         assert!(c["blocks"][1]["rows"].as_array().unwrap().is_empty());
+    }
+
+    /// T11: Becher (Öffnung zur Folie) → „Risiken“ Kritisch mit „Saugnapf“ als erster Zeile –
+    /// dieselben Zeilen wie die Engine (`summary_de`, wie ORSA); der Saugnapf steht nicht noch
+    /// einmal unter „Details“. Flacher Würfel bleibt „Keine Risiken erkannt“.
+    #[test]
+    fn supports_card_shows_suction_cup() {
+        let m = testmodels::cup();
+        let (set, rep) = supportgen::generate(&m, [0.0; 3], &Default::default(), &Default::default());
+        let engine = supportgen::risks_full(&m, &set, &rep, &Default::default());
+        let s = crate::session::tests::with_supports(m, set, rep);
+        let c = supports(&s).unwrap();
+        let b = &c["blocks"][1];
+        assert_eq!(b["tag"], "Kritisch · unkalibriert");
+        let rows = b["rows"].as_array().unwrap();
+        assert_eq!(rows[0][0], supportgen::risk::SUCTION_CUP_DE);
+        assert_eq!(rows[0][2], "warn");
+        let texts: Vec<[String; 2]> = rows.iter().map(|r| [r[0].as_str().unwrap().into(), r[1].as_str().unwrap().into()]).collect();
+        assert_eq!(texts, engine.summary_de(3));
+        let details = c["blocks"][2].to_string();
+        assert!(!details.contains("Saugnäpfe") && details.contains("Max. Abzugsfläche"), "{details}");
+
+        let m = testmodels::cube();
+        let (set, rep) = supportgen::generate(&m, [0.0; 3], &Default::default(), &Default::default());
+        let s = crate::session::tests::with_supports(m, set, rep);
+        let c = supports(&s).unwrap();
+        assert_eq!(c["blocks"][1]["tag"], "Keine Risiken erkannt · unkalibriert");
+        assert!(c["blocks"][1]["rows"].as_array().unwrap().is_empty());
+        assert!(c["blocks"][2].to_string().contains("\"Saugnäpfe\",\"keine\""), "{}", c["blocks"][2]);
     }
 
     /// Große flache Unterseite: Hinweis der Engine als erste Risiko-Zeile (gleicher Text wie in
@@ -282,7 +320,7 @@ mod tests {
         let mut s = Session::default();
         let m = meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::new(40.0, 30.0, 3.0));
         let (set, rep) = supportgen::generate(&m, [0.0; 3], &Default::default(), &Default::default());
-        let risks = supportgen::risks(&m, &set, &rep, &Default::default());
+        let risks = supportgen::risks_full(&m, &set, &rep, &Default::default());
         let count = set.supports.len();
         s.mesh = Some(m);
         (s.supports, s.support_report, s.risks) = (Some(set), Some(rep), Some(risks.clone()));
@@ -305,7 +343,7 @@ mod tests {
         let mut s = Session::default();
         let m = testmodels::island_hook();
         let (set, rep) = supportgen::generate(&m, [0.0; 3], &Default::default(), &Default::default());
-        let risks = supportgen::risks(&m, &set, &rep, &Default::default());
+        let risks = supportgen::risks_full(&m, &set, &rep, &Default::default());
         let mut rep = rep;
         rep.max_support_length_mm = 97.0;
         rep.warnings = vec![

@@ -642,7 +642,8 @@ Danach automatische Verifikation.")]
     #[tool(description = "Risikokarte der aktuellen Stützen: Zonen mit Ampel (green/yellow/red), Alltagstext \
 (z. B. „Lange, dünne Stütze hinten links“), Kennzahl, Ort (at_mm, Analyse-Rahmen), Vorschlag `fix` und fertige \
 `ops` für edit_supports. Kennzahlen: Spannweite, Fläche je Spitze, Schlankheit, Halt-Quote q(z), Sichtflächen, \
-Inseln. Schwellen sind Startwerte (unkalibriert) – Ergebnis nie „druckfertig“ nennen. Rot: zuerst Preset/Parameter \
+Inseln, flache Unterseite, dazu aus der Analyse (gleiche Lage, Schwellen wie CLAUDE.md): Saugnapf, geschlossener \
+Hohlraum, Harzfalle, Abzugsfläche (fix tilt bzw. cad_hole, keine ops). Dieselbe Karte wie die Halt-Karte in ORSA. Schwellen sind Startwerte (unkalibriert) – Ergebnis nie „druckfertig“ nennen. Rot: zuerst Preset/Parameter \
 neu generieren, sonst ≤ 10 Ops aus `ops`; Gelb nur nennen. Im ORSA-Menüband erzeugte oder bearbeitete Stützen \
 übernimmt es vorher selbst (Hinweis „Stützen aus ORSA übernommen: N“), auch ohne geladenes Modell.")]
     async fn support_risks(&self, Parameters(a): Parameters<RisksArgs>) -> Result<CallToolResult, McpError> {

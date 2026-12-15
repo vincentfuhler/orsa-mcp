@@ -26,8 +26,12 @@ pub struct Session {
     pub analysis: Option<Analysis>,
     pub supports: Option<SupportSet>,
     pub support_report: Option<SupportReport>,
-    /// Risikokarte zu `supports` (nach jedem generate/edit neu).
+    /// Risikokarte zu `supports` (nach jedem generate/edit neu, [`supportgen::risks_full`]).
     pub risks: Option<RiskMap>,
+    /// Analyse, auf der die Risikokarte aufbaut (Saugnäpfe, Hohlräume, Harzfallen, Abzugsfläche):
+    /// die von `analyze`, wenn Lage und Raster passen ([`supportgen::analysis_fits`]), sonst
+    /// eigens berechnet. Gilt für `mesh` (beim Laden zurückgesetzt).
+    risk_analysis: Option<Analysis>,
     /// Für die Ergebnis-Karten in ORSA (Netz, Lagevorschläge).
     pub mesh_info: Option<MeshInfo>,
     pub suggestions: Option<Vec<Scored>>,
@@ -384,7 +388,12 @@ zuerst load_from_mslicer"
             self.support_report = None;
             self.risks = None;
         }
-        let a = analyze::analyze(self.mesh()?, rot, &params.unwrap_or_default(), &self.effective_cosmetic());
+        let params = params.unwrap_or_default();
+        let a = analyze::analyze(self.mesh()?, rot, &params, &self.effective_cosmetic());
+        // für die Risikokarte merken (nur ohne gekürzte Listen; Lage/Raster prüft `analysis_fits`)
+        if params.max_list >= supportgen::risk::risk_analysis_params().max_list {
+            self.risk_analysis = Some(a.clone());
+        }
         self.rotation = rot;
         self.analysis = Some(a.clone());
         self.preview = preview;
@@ -485,14 +494,26 @@ zuerst load_from_mslicer"
         Ok(rep)
     }
 
-    /// Risikokarte zum aktuellen Stützen-Stand neu berechnen.
+    /// Risikokarte zum aktuellen Stützen-Stand neu berechnen – dieselbe wie
+    /// [`supportgen::risks_full`] (ORSA rechnet genau so). Die Analyse der Sitzung wird
+    /// wiederverwendet, wenn sie passt, sonst neu berechnet und gemerkt.
     fn update_risks(&mut self) -> Result<()> {
         let (Some(set), Some(rep)) = (&self.supports, &self.support_report) else {
             self.risks = None;
             return Ok(());
         };
-        self.risks = Some(supportgen::risks(self.mesh()?, set, rep, &RiskThresholds::default()));
+        let mesh = self.mesh.as_ref().ok_or_else(|| anyhow!("Kein Modell geladen"))?;
+        if !self.risk_analysis.as_ref().is_some_and(|a| supportgen::analysis_fits(a, set)) {
+            self.risk_analysis = Some(supportgen::risk_analysis(mesh, set));
+        }
+        let a = self.risk_analysis.as_ref().expect("eben gesetzt");
+        self.risks = Some(supportgen::risks_with_analysis(mesh, set, rep, a, &RiskThresholds::default()));
         Ok(())
+    }
+
+    /// Analyse, auf der [`Self::risks`] aufbaut (passt zu `supports`).
+    pub fn risk_analysis(&self) -> Option<&Analysis> {
+        self.risk_analysis.as_ref().filter(|a| self.supports.as_ref().is_some_and(|set| supportgen::analysis_fits(a, set)))
     }
 
     /// `support_risks`: Risikokarte (berechnet sie bei Bedarf).
@@ -831,6 +852,49 @@ pub(crate) mod tests {
         let m = testmodels::all().into_iter().find(|(n, _)| *n == name).unwrap().1;
         meshkit::stl::write_binary(&p, &m).unwrap();
         p.display().to_string()
+    }
+
+    /// T11 / Abnahme (2): Die Risikokarte der Sitzung (Halt-Karte, `support_risks`) ist genau die
+    /// von `supportgen::risks_full` – also die, die ORSA (`compute_risks`) für denselben Stand
+    /// zeigt. Becher (Öffnung zur Folie) → Rot „Saugnapf“; die Analyse von `analyze` wird
+    /// wiederverwendet, nach einer anderen Lage neu berechnet.
+    #[test]
+    fn session_risks_equal_engine_risks() {
+        let mut s = Session::default();
+        s.load_mesh(&stl("cup"), None, None).unwrap();
+        let a = s.analyze(Some([0.0; 3]), None, None).unwrap();
+        assert!(a.suction_cups[0].max_area_mm2 >= 50.0, "{:?}", a.suction_cups);
+        s.generate_supports(None, None).unwrap();
+        let mine = s.support_risks().unwrap();
+        let (mesh, set, rep) = (s.mesh.as_ref().unwrap(), s.supports.as_ref().unwrap(), s.support_report.as_ref().unwrap());
+        let engine = supportgen::risks_full(mesh, set, rep, &RiskThresholds::default());
+        assert_eq!(serde_json::to_value(&mine).unwrap(), serde_json::to_value(&engine).unwrap());
+        assert_eq!(mine.zones[0].kind, supportgen::RiskKind::SuctionCup);
+        assert_eq!(mine.zones[0].level, supportgen::Level::Red);
+        assert_eq!(mine.zones[0].value, a.suction_cups[0].max_area_mm2, "dieselbe Zahl wie analyze");
+        assert!(s.risk_analysis().is_some());
+
+        // gröbere Analyse (eigene Rasterweite) wird nicht übernommen: Karte bleibt gleich
+        let coarse = AnalysisParams { voxel_mm: Some(0.5), ..Default::default() };
+        s.analyze(Some([0.0; 3]), Some(coarse), None).unwrap();
+        s.generate_supports(None, None).unwrap();
+        let (mesh, set, rep) = (s.mesh.as_ref().unwrap(), s.supports.as_ref().unwrap(), s.support_report.as_ref().unwrap());
+        let engine = supportgen::risks_full(mesh, set, rep, &RiskThresholds::default());
+        assert_eq!(serde_json::to_value(s.support_risks().unwrap()).unwrap(), serde_json::to_value(&engine).unwrap());
+
+        // gekippt (Öffnung zur Seite): kein Saugnapf mehr
+        s.analyze(Some([90.0, 0.0, 0.0]), None, None).unwrap();
+        s.generate_supports(None, None).unwrap();
+        let turned = s.support_risks().unwrap();
+        assert!(!turned.zones.iter().any(|z| z.kind == supportgen::RiskKind::SuctionCup), "{:#?}", turned.zones);
+    }
+
+    /// Sitzung mit Modell und Stützen (Risikokarte wie nach `generate_supports`).
+    pub(crate) fn with_supports(mesh: Mesh, set: SupportSet, rep: SupportReport) -> Session {
+        let mut s = Session { mesh: Some(mesh), rotation: set.rotation_deg, ..Default::default() };
+        (s.supports, s.support_report) = (Some(set), Some(rep));
+        s.update_risks().unwrap();
+        s
     }
 
     #[test]

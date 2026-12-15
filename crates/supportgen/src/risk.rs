@@ -10,12 +10,21 @@
 //! | Sichtfläche | Kontakte auf Sichtflächen, nicht vom Nutzer gesperrt |
 //! | Inseln | Verifikation (Report) |
 //! | Flache Unterseite | größte zusammenhängende, fast waagrechte Abwärtsfläche (mm²) bzw. Stützenzahl |
+//! | Saugnapf | `Analysis::suction_cups`: größte Fläche zur Folie (mm²) |
+//! | Geschlossener Hohlraum | `Analysis::closed_cavities`: Volumen (mm³), orientierungsunabhängig |
+//! | Harzfalle | `Analysis::resin_traps`: Volumen (mm³) |
+//! | Abzugsfläche | `CrossSection::max_peel_area_mm2` (Querschnitt + Saugnapf, mm²) |
+//!
+//! Die vier letzten stammen aus der Druckbarkeitsanalyse (`analyze`, gleiche Rotation, Standard-
+//! Parameter wie das Werkzeug `analyze`) – dieselben Zahlen, die Claude liest. Einzige Quelle der
+//! Risikokarte für die Halt-Karte des MCP, `support_risks` und ORSA: [`risks_full`].
 //!
 //! Schwellen: [`RiskThresholds`] – Startwerte, **unkalibriert** (Konzept E).
 
 use crate::placement::{self, MIN_PEEL_AREA_MM2, Points, down_angle_deg, tip_area};
 use crate::{EditOp, SupportReport, SupportSet, model_voxel};
 use analyze::components::label;
+use analyze::{Analysis, AnalysisParams, Cosmetic, Pocket};
 use analyze::raster::{Grid, rasterize};
 use meshkit::{Aabb, Mesh, V3, rays::VerticalIndex};
 use schemars::JsonSchema;
@@ -59,6 +68,21 @@ pub enum RiskKind {
     Island,
     /// Große flache Unterseite (Stützenteppich, hohe Abzugskraft): besser kippen.
     FlatUnderside,
+    /// Saugnapf (Analyse): zur Folie offene Mulde, größte Fläche in mm².
+    SuctionCup,
+    /// Geschlossener Hohlraum (Analyse): eingeschlossenes Harz, Volumen in mm³.
+    ClosedVoid,
+    /// Harzfalle (Analyse): Harz läuft beim Heben nicht ab, Volumen in mm³.
+    ResinTrap,
+    /// Größte Abzugsfläche (Analyse: Querschnitt + Saugnapf) in mm².
+    PeelArea,
+}
+
+impl RiskKind {
+    /// Risiko aus der Druckbarkeitsanalyse (nicht aus den Stützen).
+    pub fn from_analysis(self) -> bool {
+        matches!(self, RiskKind::SuctionCup | RiskKind::ClosedVoid | RiskKind::ResinTrap | RiskKind::PeelArea)
+    }
 }
 
 /// Vorschlag zur Behebung.
@@ -75,6 +99,8 @@ pub enum Fix {
     Tilt,
     /// Nutzer fragen (z. B. Narbe auf Sichtfläche zulassen?).
     AskUser,
+    /// Ablauf- bzw. Belüftungsloch im CAD vorsehen (Lage hilft nicht).
+    CadHole,
 }
 
 /// Schwellen [Gelb ab, Rot ab] – Startwerte, zentral, kalibrierbar je Harz (Konzept E).
@@ -100,6 +126,14 @@ pub struct RiskThresholds {
     /// mindestens `flat_underside_min_mm2` da ist (sonst wäre „flache Unterseite“ falsch).
     pub flat_underside_supports: usize,
     pub flat_underside_min_mm2: f32,
+    /// Saugnapf, größte Fläche (mm²): Gelb ab `[0]`, Rot ab `[1]`.
+    pub suction_cup_mm2: [f32; 2],
+    /// Geschlossener Hohlraum, Volumen (mm³): Rot ab diesem Wert (Ablauflöcher).
+    pub closed_void_mm3: f32,
+    /// Harzfalle, Volumen (mm³): Gelb ab `[0]`, Rot ab `[1]`.
+    pub resin_trap_mm3: [f32; 2],
+    /// Größte Abzugsfläche (mm²): Gelb ab `[0]`, Rot über `[1]`.
+    pub peel_area_mm2: [f32; 2],
 }
 
 impl Default for RiskThresholds {
@@ -120,6 +154,13 @@ impl Default for RiskThresholds {
             flat_underside_mm2: 600.0,
             flat_underside_supports: 500,
             flat_underside_min_mm2: 100.0,
+            // aus CLAUDE.md („Kennzahlen-Schwellen“), unkalibriert: OK → kein Risiko,
+            // „Handeln“ → Gelb, „Abbruch / Nutzer fragen“ → Rot. Ein geschlossener Hohlraum
+            // ≥ 50 mm³ ist immer Rot (Ablauflöcher, lässt sich nicht wegorientieren).
+            suction_cup_mm2: [10.0, 50.0],
+            closed_void_mm3: 50.0,
+            resin_trap_mm3: [100.0, 500.0],
+            peel_area_mm2: [1500.0, 3000.0],
         }
     }
 }
@@ -183,12 +224,26 @@ impl RiskMap {
         self.zones.iter().filter(|z| z.level == level).count()
     }
 
-    /// Zeilen der Halt-Karte in Alltagssprache: die ersten `n` Zonen als `[Text, Wert]`, danach
-    /// ggf. „Weitere Risiken“ mit der Anzahl. Gemeinsam für die Karte des MCP und die von ORSA.
+    /// Zonen, die die Halt-Karte nennt: die ersten `n`, dazu die große flache Unterseite, falls
+    /// sie nicht darunter ist (Hinweis „Lage vorschlagen“ hängt an ihr).
+    pub fn shown(&self, n: usize) -> Vec<&RiskZone> {
+        let mut v: Vec<&RiskZone> = self.top(n).iter().collect();
+        if let Some(f) = self.flat_underside()
+            && !v.iter().any(|z| z.id == f.id)
+        {
+            v.push(f);
+        }
+        v
+    }
+
+    /// Zeilen der Halt-Karte in Alltagssprache: die Zonen aus [`Self::shown`] als `[Text, Wert]`,
+    /// danach ggf. „Weitere Risiken“ mit der Anzahl. Gemeinsam für die Karte des MCP und die von
+    /// ORSA – beide zeigen damit für denselben Stand dieselben Zeilen.
     pub fn summary_de(&self, n: usize) -> Vec<[String; 2]> {
-        let mut rows: Vec<[String; 2]> = self.top(n).iter().map(|z| z.plain_de().map(str::to_owned)).collect();
-        if self.zones.len() > n {
-            rows.push(["Weitere Risiken".to_owned(), thousands_de(self.zones.len() - n)]);
+        let shown = self.shown(n);
+        let mut rows: Vec<[String; 2]> = shown.iter().map(|z| z.plain_de().map(str::to_owned)).collect();
+        if self.zones.len() > shown.len() {
+            rows.push(["Weitere Risiken".to_owned(), thousands_de(self.zones.len() - shown.len())]);
         }
         rows
     }
@@ -206,9 +261,45 @@ impl RiskZone {
     }
 }
 
-/// Risikokarte für `set` am Modell (Modellkoordinaten, wie `generate`). Inseln ohne Halt kommen
-/// aus `report` (Verifikation von `generate`/`apply_edits`).
-pub fn risks(model: &Mesh, set: &SupportSet, report: &SupportReport, th: &RiskThresholds) -> RiskMap {
+/// Parameter der Analyse für die Risikokarte: die Standardwerte des Werkzeugs `analyze`
+/// (gestützt, nicht auf der Plattform) – damit nennen Karte und Claude dieselben Zahlen.
+pub fn risk_analysis_params() -> AnalysisParams {
+    AnalysisParams::default()
+}
+
+/// Druckbarkeitsanalyse für die Risikokarte von `set` (Rotation des Satzes, [`risk_analysis_params`]).
+pub fn risk_analysis(model: &Mesh, set: &SupportSet) -> Analysis {
+    analyze::analyze(model, set.rotation_deg, &risk_analysis_params(), &Cosmetic::default())
+}
+
+/// Lässt sich `a` (z. B. die schon vorhandene Analyse einer Sitzung) für die Risikokarte von
+/// `set` verwenden – gleiche Rotation, gestützt, gleiche Rasterweite/Schichthöhe wie
+/// [`risk_analysis`]? Saugnäpfe, Hohlräume, Harzfallen und Abzugsfläche hängen weder vom
+/// kritischen Winkel noch von Sichtflächen ab. (`max_list` sieht man `a` nicht an – das prüft der
+/// Aufrufer an seinen Parametern.)
+pub fn analysis_fits(a: &Analysis, set: &SupportSet) -> bool {
+    let (v, l) = analyze::grid_steps(a.size_mm, &risk_analysis_params());
+    a.rotation_deg == set.rotation_deg && !a.on_plate && a.voxel_mm == v && a.layer_mm == l
+}
+
+/// Vollständige Risikokarte für `set` am Modell (Modellkoordinaten, wie `generate`): Stützen-
+/// Risiken plus Saugnäpfe, geschlossene Hohlräume, Harzfallen und Abzugsfläche aus der Analyse.
+/// Inseln ohne Halt kommen aus `report` (Verifikation von `generate`/`apply_edits`).
+///
+/// **Einzige Quelle** für die Halt-Karte des MCP, das Werkzeug `support_risks` und ORSA – für
+/// denselben Stand (Modell, Satz, Bericht) liefern alle dieselbe Karte. Rechenintensiv (rastert
+/// das Modell zweimal): in ORSA nur im Hintergrund.
+pub fn risks_full(model: &Mesh, set: &SupportSet, report: &SupportReport, th: &RiskThresholds) -> RiskMap {
+    risks_with_analysis(model, set, report, &risk_analysis(model, set), th)
+}
+
+/// Wie [`risks_full`] mit einer schon berechneten Analyse `a` – nur, wenn
+/// [`analysis_fits`]`(a, set)` gilt (sonst weicht die Karte von [`risks_full`] ab).
+pub fn risks_with_analysis(model: &Mesh, set: &SupportSet, report: &SupportReport, a: &Analysis, th: &RiskThresholds) -> RiskMap {
+    risks_impl(model, set, report, Some(a), th)
+}
+
+fn risks_impl(model: &Mesh, set: &SupportSet, report: &SupportReport, analysis: Option<&Analysis>, th: &RiskThresholds) -> RiskMap {
     let (m, _) = model.oriented(set.rotation_deg);
     let b = m.bounds();
     let v = model_voxel(&m);
@@ -230,6 +321,9 @@ pub fn risks(model: &Mesh, set: &SupportSet, report: &SupportReport, th: &RiskTh
         raw.push(Raw::new(RiskKind::Cosmetic, Level::Red, 1.0, [0.0, 0.0], s.contact, vec![s.id], Fix::AskUser));
     }
     flat_underside(&m, set, th, &mut raw);
+    if let Some(a) = analysis {
+        print_risks(a, &b, th, &mut raw);
+    }
     for i in &report.unsupported_islands {
         let at = [i.anchor_mm[0], i.anchor_mm[1], i.z_mm];
         let mut r = Raw::new(RiskKind::Island, Level::Red, i.area_mm2, [0.0, 0.0], at, vec![], Fix::AddNear { x: at[0], y: at[1], z: at[2] });
@@ -278,7 +372,9 @@ fn severity(z: &RiskZone) -> f32 {
         RiskKind::Hold => z.limit[0] / z.value.max(1e-6),
         RiskKind::Cosmetic | RiskKind::Island => 10.0 + z.supports.len() as f32,
         // Kippen behebt meist auch die übrigen gelben Zonen: vor ihnen nennen
-        RiskKind::FlatUnderside => 10.0 + z.value / z.limit[0].max(1e-6),
+        RiskKind::FlatUnderside | RiskKind::PeelArea => 10.0 + z.value / z.limit[0].max(1e-6),
+        // Saugnapf, Hohlraum, Harzfalle: Stützen helfen nicht – vor allen anderen nennen
+        RiskKind::SuctionCup | RiskKind::ClosedVoid | RiskKind::ResinTrap => 1000.0 + z.value / z.limit[0].max(1e-6),
         _ => z.value / z.limit[0].max(1e-6),
     }
 }
@@ -353,6 +449,19 @@ impl Raw {
                 FLAT_UNDERSIDE_DE.to_owned(),
                 // Stützenzahl steht in der Halt-Karte schon im Block „Stützen“ (jede Kennzahl einmal)
                 format!("{} mm² flach", thousands_de(self.value.round() as usize)),
+            ),
+            RiskKind::SuctionCup => (
+                if self.aux > 0.5 { SUCTION_CUP_CLOSING_DE } else { SUCTION_CUP_DE }.to_owned(),
+                format!("{} mm²", de(self.value, 0)),
+            ),
+            RiskKind::ClosedVoid => (CLOSED_VOID_DE.to_owned(), format!("{} mm³", de(self.value, 0))),
+            RiskKind::ResinTrap => (
+                if self.level == Level::Red { "Große Harzfalle – kippen oder Ablaufloch" } else { "Harzfalle – kippen" }.to_owned(),
+                format!("{} mm³", de(self.value, 0)),
+            ),
+            RiskKind::PeelArea => (
+                "Große Abzugsfläche – 30–45° kippen".to_owned(),
+                format!("{} mm² in {} mm Höhe", de(self.value, 0), de(self.at[2], 0)),
             ),
         };
         RiskZone {
@@ -511,6 +620,64 @@ pub fn thousands_de(n: usize) -> String {
 
 /// Text der Zone [`RiskKind::FlatUnderside`].
 pub const FLAT_UNDERSIDE_DE: &str = "Große flache Unterseite – Kippen empfohlen";
+/// Texte der Zone [`RiskKind::SuctionCup`] (offen bzw. wird später zum geschlossenen Hohlraum).
+pub const SUCTION_CUP_DE: &str = "Saugnapf – kippen oder Belüftungsloch";
+pub const SUCTION_CUP_CLOSING_DE: &str = "Saugnapf, wird zum Hohlraum – Belüftungsloch im CAD";
+/// Text der Zone [`RiskKind::ClosedVoid`].
+pub const CLOSED_VOID_DE: &str = "Geschlossener Hohlraum – Ablauflöcher im CAD";
+
+/// Stufe für „ab Schwelle“ (≥, wie die Tabelle in CLAUDE.md).
+fn at_least(v: f32, lim: [f32; 2]) -> Level {
+    if v >= lim[1] {
+        Level::Red
+    } else if v >= lim[0] {
+        Level::Yellow
+    } else {
+        Level::Green
+    }
+}
+
+/// Risiken aus der Druckbarkeitsanalyse: Saugnäpfe, geschlossene Hohlräume, Harzfallen,
+/// Abzugsfläche (Orte im Analyse-Rahmen = Rahmen der Stützen).
+fn print_risks(a: &Analysis, b: &Aabb, th: &RiskThresholds, out: &mut Vec<Raw>) {
+    let pocket = |kind: RiskKind, level: Level, value: f32, limit: [f32; 2], p: &Pocket, fix: Fix| {
+        let at = [p.centroid_mm[0], p.centroid_mm[1], 0.5 * (p.z_from_mm + p.z_to_mm)];
+        let mut r = Raw::new(kind, level, value, limit, at, vec![], fix);
+        r.z = [p.z_from_mm, p.z_to_mm];
+        r
+    };
+    for p in &a.suction_cups {
+        let level = at_least(p.max_area_mm2, th.suction_cup_mm2);
+        if level != Level::Green {
+            let fix = if p.becomes_closed { Fix::CadHole } else { Fix::Tilt };
+            let mut r = pocket(RiskKind::SuctionCup, level, p.max_area_mm2, th.suction_cup_mm2, p, fix);
+            r.aux = if p.becomes_closed { 1.0 } else { 0.0 };
+            out.push(r);
+        }
+    }
+    let void = [th.closed_void_mm3, th.closed_void_mm3];
+    for p in a.closed_cavities.iter().filter(|p| p.volume_mm3 >= th.closed_void_mm3) {
+        out.push(pocket(RiskKind::ClosedVoid, Level::Red, p.volume_mm3, void, p, Fix::CadHole));
+    }
+    for p in &a.resin_traps {
+        let level = at_least(p.volume_mm3, th.resin_trap_mm3);
+        if level != Level::Green {
+            out.push(pocket(RiskKind::ResinTrap, level, p.volume_mm3, th.resin_trap_mm3, p, Fix::Tilt));
+        }
+    }
+    let peel = a.cross_section.max_peel_area_mm2;
+    let level = if peel > th.peel_area_mm2[1] {
+        Level::Red
+    } else if peel >= th.peel_area_mm2[0] {
+        Level::Yellow
+    } else {
+        Level::Green
+    };
+    if level != Level::Green {
+        let at = [0.5 * (b.min[0] + b.max[0]), 0.5 * (b.min[1] + b.max[1]), a.cross_section.max_peel_z_mm];
+        out.push(Raw::new(RiskKind::PeelArea, level, peel, th.peel_area_mm2, at, vec![], Fix::Tilt));
+    }
+}
 
 /// Größte zusammenhängende, fast waagrechte Abwärtsfläche: Fläche (mm²), Schwerpunkt, Hülle
 /// (min, max). Dreiecke hängen über gemeinsame Ecken zusammen (Lage auf 1 µm gerundet, damit
@@ -895,7 +1062,7 @@ mod tests {
 
     fn run(m: &Mesh, rot: [f32; 3], p: &SupportParams, c: &Cosmetic) -> (SupportSet, RiskMap) {
         let (set, r) = generate(m, rot, p, c);
-        let map = risks(m, &set, &r, &RiskThresholds::default());
+        let map = risks_full(m, &set, &r, &RiskThresholds::default());
         (set, map)
     }
 
@@ -977,15 +1144,15 @@ mod tests {
         let m = tm::cube();
         let (set, r) = generate(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
         let few = RiskThresholds { flat_underside_supports: set.supports.len() - 1, ..Default::default() };
-        assert!(risks(&m, &set, &r, &few).flat_underside().is_some());
+        assert!(risks_full(&m, &set, &r, &few).flat_underside().is_some());
         let small = RiskThresholds { flat_underside_mm2: 399.0, ..Default::default() };
-        assert!(risks(&m, &set, &r, &small).flat_underside().is_some());
-        assert!(risks(&m, &set, &r, &RiskThresholds::default()).flat_underside().is_none());
+        assert!(risks_full(&m, &set, &r, &small).flat_underside().is_some());
+        assert!(risks_full(&m, &set, &r, &RiskThresholds::default()).flat_underside().is_none());
 
         let corner = cuboid(V3::zeros(), V3::repeat(13.2));
         let (set, r) = generate(&corner, [45.0, 35.26, 0.0], &SupportParams::default(), &Cosmetic::default());
         let any = RiskThresholds { flat_underside_mm2: 0.0, flat_underside_supports: 0, ..Default::default() };
-        assert!(risks(&corner, &set, &r, &any).flat_underside().is_none());
+        assert!(risks_full(&corner, &set, &r, &any).flat_underside().is_none());
         assert_eq!(thousands_de(2179), "2.179");
         assert_eq!(thousands_de(12), "12");
         assert_eq!(de(10360.4, 0), "10.360");
@@ -1002,7 +1169,7 @@ mod tests {
         let (mut set, _) = generate(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
         set.retain(|s| s.id % 4 == 0);
         let r = report(&m.oriented([0.0; 3]).0, &set, 0);
-        let map = risks(&m, &set, &r, &RiskThresholds::default());
+        let map = risks_full(&m, &set, &r, &RiskThresholds::default());
         let span = map.zones.iter().find(|z| z.kind == RiskKind::Span).expect("Spannweite");
         assert!(span.value > 1.5 && span.text.starts_with("Freier Überhang"), "{span:?}");
         assert!(span.value_text.ends_with("mm bis zur nächsten Stütze"));
@@ -1026,7 +1193,7 @@ mod tests {
         set.retain(|s| s.source == Source::Minimum);
         assert_eq!(set.supports.len(), 1);
         let r = report(&model.oriented(rot).0, &set, 0);
-        let map = risks(&model, &set, &r, &RiskThresholds::default());
+        let map = risks_full(&model, &set, &r, &RiskThresholds::default());
         assert_eq!(map.level, Level::Red);
         assert!(has(&map, RiskKind::Hold, Level::Red) && has(&map, RiskKind::TipLoad, Level::Red), "{:#?}", map.zones);
         assert!(map.min_hold_pct.unwrap() < 0.1);
@@ -1052,6 +1219,100 @@ mod tests {
         assert_eq!(map.tag(), "Prüfen · unkalibriert");
     }
 
+    /// T11: Becher, Öffnung zur Folie (cup.stl-artig) → Rot „Saugnapf“ (≈ 314 mm² ≥ 50) als erste
+    /// Zone, Tag „Kritisch“, Vorschlag Kippen; die Fläche ist die der Analyse (gleiche Zahl wie
+    /// bei Claude).
+    #[test]
+    fn cup_suction_is_red() {
+        let m = tm::cup();
+        let (set, map) = run(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        assert_eq!(map.level, Level::Red, "{:#?}", map.zones);
+        assert_eq!(map.tag(), "Kritisch · unkalibriert");
+        let z = &map.zones[0];
+        assert_eq!((z.kind, z.level), (RiskKind::SuctionCup, Level::Red), "{:#?}", map.zones);
+        assert_eq!(z.text, SUCTION_CUP_DE);
+        assert!((z.value - 314.0).abs() < 20.0, "{}", z.value);
+        assert_eq!(z.value_text, format!("{} mm²", de(z.value, 0)));
+        assert!(matches!(z.fix, Fix::Tilt) && z.ops.is_empty());
+        assert_eq!(map.summary_de(3)[0], [SUCTION_CUP_DE.to_owned(), z.value_text.clone()]);
+        let a = risk_analysis(&m, &set);
+        assert_eq!(z.value, a.suction_cups[0].max_area_mm2);
+        assert!(z.z_mm[1] > z.z_mm[0]);
+    }
+
+    /// Schwellen aus CLAUDE.md: Saugnapf < 10 kein Risiko, ≥ 10 Gelb, ≥ 50 Rot; Harzfalle ≥ 100
+    /// Gelb, ≥ 500 Rot; Abzugsfläche ≥ 1.500 Gelb, > 3.000 Rot; Hohlraum ≥ 50 mm³ Rot.
+    #[test]
+    fn analysis_thresholds() {
+        let m = tm::cup();
+        let (set, r) = generate(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let a = risk_analysis(&m, &set);
+        let area = a.suction_cups[0].max_area_mm2;
+        let level = |th: RiskThresholds| {
+            let map = risks_with_analysis(&m, &set, &r, &a, &th);
+            map.zones.iter().find(|z| z.kind == RiskKind::SuctionCup).map(|z| z.level)
+        };
+        assert_eq!(level(RiskThresholds { suction_cup_mm2: [area - 1.0, area + 1.0], ..Default::default() }), Some(Level::Yellow));
+        assert_eq!(level(RiskThresholds { suction_cup_mm2: [area + 1.0, area + 2.0], ..Default::default() }), None);
+        assert_eq!(level(RiskThresholds::default()), Some(Level::Red));
+        assert_eq!(at_least(10.0, [10.0, 50.0]), Level::Yellow);
+        assert_eq!(at_least(9.9, [10.0, 50.0]), Level::Green);
+        assert_eq!(at_least(50.0, [10.0, 50.0]), Level::Red);
+        let th = RiskThresholds::default();
+        assert_eq!((th.suction_cup_mm2, th.closed_void_mm3, th.resin_trap_mm3, th.peel_area_mm2), ([10.0, 50.0], 50.0, [100.0, 500.0], [1500.0, 3000.0]));
+    }
+
+    /// Becher umgedreht (Öffnung nach unten, gestützt): Harzfalle ≈ 5.650 mm³ ≥ 500 → Rot.
+    /// Hohlkugel: geschlossener Hohlraum → Rot mit Ablauflöchern im CAD (orientierungsunabhängig).
+    #[test]
+    fn resin_trap_and_closed_void_are_red() {
+        let (_, map) = run(&tm::cup(), [180.0, 0.0, 0.0], &SupportParams::default(), &Cosmetic::default());
+        let z = map.zones.iter().find(|z| z.kind == RiskKind::ResinTrap).expect("Harzfalle");
+        assert_eq!(z.level, Level::Red);
+        assert!(z.text.contains("Harzfalle") && z.value_text.ends_with("mm³"), "{z:?}");
+        assert!(!map.zones.iter().any(|z| z.kind == RiskKind::SuctionCup), "{:#?}", map.zones);
+
+        let (_, map) = run(&tm::hollow_sphere(), [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let z = map.zones.iter().find(|z| z.kind == RiskKind::ClosedVoid).expect("Hohlraum");
+        assert_eq!((z.level, &z.fix), (Level::Red, &Fix::CadHole));
+        assert_eq!(z.text, CLOSED_VOID_DE);
+        assert!(z.value > 8000.0, "{}", z.value);
+        assert!(map.top(3).iter().any(|z| z.kind == RiskKind::ClosedVoid), "{:#?}", map.zones);
+        let cup = map.zones.iter().find(|z| z.kind == RiskKind::SuctionCup).expect("Saugnapf");
+        assert_eq!((cup.text.as_str(), &cup.fix), (SUCTION_CUP_CLOSING_DE, &Fix::CadHole));
+    }
+
+    /// Große Abzugsfläche: Platte 60 × 40 mm (2.400 mm²) → Gelb „Große Abzugsfläche“, kippen;
+    /// die flache Unterseite steht trotzdem in der Zusammenfassung.
+    #[test]
+    fn large_peel_area_is_yellow() {
+        let m = cuboid(V3::zeros(), V3::new(60.0, 40.0, 3.0));
+        let (_, map) = run(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let z = map.zones.iter().find(|z| z.kind == RiskKind::PeelArea).expect("Abzugsfläche");
+        assert_eq!(z.level, Level::Yellow);
+        assert!((z.value - 2400.0).abs() < 60.0, "{}", z.value);
+        assert!(z.text.starts_with("Große Abzugsfläche") && z.value_text.contains("mm² in"), "{z:?}");
+        assert!(map.summary_de(1).iter().any(|r| r[0] == FLAT_UNDERSIDE_DE), "{:?}", map.summary_de(1));
+    }
+
+    /// Die vorhandene Analyse (passende Lage, Standardraster) ergibt dieselbe Karte wie
+    /// `risks_full`; eine andere Rasterweite oder Lage passt nicht.
+    #[test]
+    fn reused_analysis_gives_same_map() {
+        let m = tm::cup();
+        let (set, r) = generate(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let full = risks_full(&m, &set, &r, &RiskThresholds::default());
+        let p = AnalysisParams { critical_angle_deg: 35.0, ..Default::default() };
+        let a = analyze::analyze(&m, [0.0; 3], &p, &Cosmetic { cones: vec![NormalCone { dir: [0.0, 0.0, 1.0], angle_deg: 10.0 }], faces: vec![] });
+        assert!(analysis_fits(&a, &set));
+        let reused = risks_with_analysis(&m, &set, &r, &a, &RiskThresholds::default());
+        assert_eq!(serde_json::to_value(&full).unwrap(), serde_json::to_value(&reused).unwrap());
+        let coarse = analyze::analyze(&m, [0.0; 3], &AnalysisParams { voxel_mm: Some(0.5), ..Default::default() }, &Cosmetic::default());
+        assert!(!analysis_fits(&coarse, &set));
+        let turned = analyze::analyze(&m, [90.0, 0.0, 0.0], &AnalysisParams::default(), &Cosmetic::default());
+        assert!(!analysis_fits(&turned, &set));
+    }
+
     /// 5: Unterseite ist Sichtfläche und Meiden ist aus → rot (Kontakte auf Sichtfläche);
     /// alle Stützen entfernt → rot (Insel ohne Halt).
     #[test]
@@ -1068,7 +1329,7 @@ mod tests {
         let (mut set, _) = generate(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
         set.retain(|_| false);
         let r = report(&m.oriented([0.0; 3]).0, &set, 0);
-        let map = risks(&m, &set, &r, &RiskThresholds::default());
+        let map = risks_full(&m, &set, &r, &RiskThresholds::default());
         assert!(has(&map, RiskKind::Island, Level::Red), "{:#?}", map.zones);
         assert!(map.zones.iter().any(|z| z.text.starts_with("Teil ohne Halt")));
     }

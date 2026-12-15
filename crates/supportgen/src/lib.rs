@@ -12,7 +12,7 @@
 //! 5. Verifikation: Modell + Stützen + Raft rastern, Inseln suchen (Plattform = Halt).
 //!    Jede Restinsel bekommt eine Stütze an ihrem Ankerpixel. Bis zu `island_passes` Runden.
 //!
-//! Prüfung: [`risk::risks`] liefert die Risikokarte (Konzept C).
+//! Prüfung: [`risk::risks_full`] liefert die Risikokarte (Konzept C) – Stützen und Analyse.
 //!
 //! Eigene Herleitung (Raster-/Strahl-Ansatz); kein Code aus PrusaSlicer/UVtools (AGPL).
 //! Siehe ARCHITECTURE.md §Algorithmen für Literatur und Roadmap (Baumstützen, Querstreben).
@@ -34,7 +34,7 @@ mod model_tests;
 pub use geometry::{FaceRanges, GEOMETRY_VERSION, SupportFaces, convex_hull, print_meshes, print_scene};
 pub use model::{Actor, Brace, LOCK_RADIUS_MM, Raft, SUPPORT_SET_VERSION, Source, Support, SupportDiff, SupportSet};
 pub use preset::Preset;
-pub use risk::{Fix, Level, RiskKind, RiskMap, RiskThresholds, RiskZone, risks};
+pub use risk::{Fix, Level, RiskKind, RiskMap, RiskThresholds, RiskZone, analysis_fits, risk_analysis, risks_full, risks_with_analysis};
 
 use analyze::{Cosmetic, Island, raster::{Grid, rasterize}};
 use meshkit::{Mesh, V3, rays::VerticalIndex};

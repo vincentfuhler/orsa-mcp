@@ -153,6 +153,20 @@ pub fn auto_voxel(size: [f32; 3]) -> f32 {
     (m / 200.0).clamp(0.05, 1.0)
 }
 
+/// Rasterweite und Schichthöhe (mm), mit denen [`analyze_oriented`] ein Modell der Größe `size`
+/// (Analyse-Rahmen) rastert: `p.voxel_mm`/`p.layer_mm` bzw. automatisch, gedeckelt durch das
+/// Speicherbudget (~150 M Voxel).
+pub fn grid_steps(size: [f32; 3], p: &AnalysisParams) -> (f32, f32) {
+    let mut voxel = p.voxel_mm.unwrap_or_else(|| auto_voxel(size));
+    let mut layer = p.layer_mm.unwrap_or(voxel);
+    let est = |v: f32, l: f32| (size[0] / v + 4.0) * (size[1] / v + 4.0) * (size[2] / l + 1.0);
+    while est(voxel, layer) > 150e6 {
+        voxel *= 1.25;
+        layer *= 1.25;
+    }
+    (voxel, layer)
+}
+
 /// Komplettanalyse eines Modells (Modellkoordinaten) in Rotation `rot_deg`.
 pub fn analyze(model: &Mesh, rot_deg: [f32; 3], p: &AnalysisParams, cosmetic: &Cosmetic) -> Analysis {
     let (m, _) = model.oriented(rot_deg);
@@ -163,14 +177,7 @@ pub fn analyze(model: &Mesh, rot_deg: [f32; 3], p: &AnalysisParams, cosmetic: &C
 pub fn analyze_oriented(m: &Mesh, rot_deg: [f32; 3], p: &AnalysisParams, cos_mask: &[bool]) -> Analysis {
     let b = m.bounds();
     let size = b.size();
-    let mut voxel = p.voxel_mm.unwrap_or_else(|| auto_voxel(size));
-    let mut layer = p.layer_mm.unwrap_or(voxel);
-    // Speicherbudget (~150 M Voxel)
-    let est = |v: f32, l: f32| (size[0] / v + 4.0) * (size[1] / v + 4.0) * (size[2] / l + 1.0);
-    while est(voxel, layer) > 150e6 {
-        voxel *= 1.25;
-        layer *= 1.25;
-    }
+    let (voxel, layer) = grid_steps(size, p);
     let grid = rasterize(m, voxel, layer, 2);
 
     let overhang = overhang_stats(m, p.critical_angle_deg, p.on_plate, layer, cos_mask);
