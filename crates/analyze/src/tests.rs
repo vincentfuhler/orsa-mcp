@@ -86,3 +86,20 @@ fn cosmetic_mask() {
     let a = analyze(&m, [180.0, 0.0, 0.0], &AnalysisParams { voxel_mm: Some(0.5), ..Default::default() }, &c);
     assert!(a.overhang.cosmetic_area_mm2 < 1e-3, "Sichtfläche zeigt nach oben");
 }
+
+#[test]
+fn peel_areas_match_cross_section_stats() {
+    // Becher mit Öffnung zur FEP (nach oben): Saugnapf zählt zur Abzugsfläche
+    let (m, _) = tm::cup().oriented([0.0; 3]);
+    let p = AnalysisParams { voxel_mm: Some(0.25), ..Default::default() };
+    let a = analyze_oriented(&m, [0.0; 3], &p, &[]);
+    let g = raster::rasterize(&m, 0.25, 0.25, 2);
+    let peel = peel_areas(&g, false);
+    assert_eq!(peel.len(), g.layers.len());
+    let max = peel.iter().cloned().fold(0.0, f32::max);
+    assert!((max - a.cross_section.max_peel_area_mm2).abs() < 1e-3, "{max} vs {}", a.cross_section.max_peel_area_mm2);
+    // Wandschicht z ≈ 10 mm: Ring (≈ 138 mm²) + Napf (≈ 314 mm²)
+    let k = 40;
+    let ring = g.layers[k].iter().map(|&v| v as f32).sum::<f32>() * g.px_area();
+    assert!((ring - 138.0).abs() < 15.0 && (peel[k] - 452.0).abs() < 20.0, "Ring {ring}, Abzug {}", peel[k]);
+}

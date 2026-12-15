@@ -125,21 +125,34 @@ pub fn orient(s: &Session) -> Option<Value> {
     (!blocks.is_empty()).then(|| card("orient", "Lagevorschläge", blocks))
 }
 
-/// Reiter Stützen: „Halt“ (Prüfergebnis und Kräfte).
+/// Reiter Stützen: „Halt“ – Risiken (Tag + Top-3 in Alltagssprache), Prüfergebnis (≤ 5 Zeilen),
+/// Details, Kräfte. Der Tag verspricht keinen Druckerfolg („Keine Risiken erkannt · unkalibriert“).
 pub fn supports(s: &Session) -> Option<Value> {
     let r = s.support_report.as_ref()?;
     let open = r.unsupported_islands.len();
-    let mut check = vec![
-        row("Stützen", format!("{} ({} auf dem Modell)", r.count, r.on_model)),
+    let mut blocks = Vec::new();
+    if let Some(m) = &s.risks {
+        let mut rows: Vec<Value> = m.top(3).iter().map(|z| row_tone(&z.text, z.value_text.clone(), true)).collect();
+        if m.zones.len() > 3 {
+            rows.push(row("Weitere Risiken", (m.zones.len() - 3).to_string()));
+        }
+        blocks.push(block("Risiken", &m.tag(), rows));
+    }
+    let mut check = vec![row("Stützen", format!("{} ({} auf dem Modell)", r.count, r.on_model))];
+    if let (Some(q), Some(m)) = (r.min_hold_pct, &s.risks) {
+        check.push(row_tone("Halt-Quote (min.)", format!("{} % (Ziel {} %)", de(q, 2), de(m.q_min_pct, 1)), q < m.q_min_pct));
+    }
+    check.extend([
         row_tone("Inseln ohne Halt", open.to_string(), open > 0),
         row_tone("Kontakte auf Sichtflächen", r.contacts_on_cosmetic.to_string(), r.contacts_on_cosmetic > 0),
         row_tone("Längste Stütze", format!("{} mm", de(r.max_support_length_mm, 0)), r.max_support_length_mm >= 40.0),
-        row("Gesamthöhe", format!("{} mm", de(r.total_height_mm, 1))),
-    ];
+    ]);
+    blocks.push(block("Ergebnis der Prüfung", if open == 0 { "" } else { "offen" }, check));
+    let mut details = vec![row("Gesamthöhe", format!("{} mm", de(r.total_height_mm, 1)))];
     if let Some([x, y]) = r.raft_size_mm {
-        check.push(row("Raft", format!("{} × {} mm", de(x, 0), de(y, 0))));
+        details.push(row("Raft", format!("{} × {} mm", de(x, 0), de(y, 0))));
     }
-    let mut blocks = vec![block("Ergebnis der Prüfung", if open == 0 { "bestanden" } else { "offen" }, check)];
+    blocks.push(block("Details", "", details));
     if let Some(a) = &s.analysis {
         let suction: f32 = a.suction_cups.iter().map(|p| p.max_area_mm2).fold(0.0, f32::max);
         blocks.push(block(
@@ -174,6 +187,37 @@ mod tests {
         assert_eq!(de(26.61, 1), "26,6");
         assert_eq!(rot([138.45, -33.0, -75.98]), "138,5° / −33,0° / −76,0°");
         assert_eq!(rot([43.46, 13.71, -0.04]), "43,5° / 13,7° / 0,0°");
+    }
+
+    /// Halt-Karte: Tag ohne Freigabe-Versprechen, Top-3 in Alltagssprache.
+    #[test]
+    fn supports_card_shows_tag_and_top3() {
+        let mut s = Session::default();
+        let m = testmodels::island_hook();
+        let (set, rep) = supportgen::generate(&m, [0.0; 3], &Default::default(), &Default::default());
+        let risks = supportgen::risks(&m, &set, &rep, &Default::default());
+        s.mesh = Some(m);
+        (s.supports, s.support_report, s.risks) = (Some(set), Some(rep), Some(risks.clone()));
+        let c = supports(&s).unwrap();
+        let b = &c["blocks"][0];
+        assert_eq!(b["head"], "Risiken");
+        assert_eq!(b["tag"], "Prüfen · unkalibriert");
+        let rows = b["rows"].as_array().unwrap();
+        assert!(!rows.is_empty() && rows.len() <= 4);
+        assert_eq!(rows[0][0], risks.zones[0].text.as_str());
+        assert!(rows[0][0].as_str().unwrap().contains("lange, dünne Stützen"), "{rows:?}");
+        assert_eq!(rows[0][2], "warn");
+        assert!(c["blocks"].as_array().unwrap().iter().all(|b| b["tag"] != "bestanden"));
+        assert!(c["blocks"][1]["rows"].as_array().unwrap().len() <= 5);
+
+        // ohne Risiken: „Keine Risiken erkannt · unkalibriert“, keine Zeilen
+        let m = testmodels::cube();
+        let (set, rep) = supportgen::generate(&m, [0.0; 3], &Default::default(), &Default::default());
+        s.risks = Some(supportgen::risks(&m, &set, &rep, &Default::default()));
+        (s.supports, s.support_report) = (Some(set), Some(rep));
+        let c = supports(&s).unwrap();
+        assert_eq!(c["blocks"][0]["tag"], "Keine Risiken erkannt · unkalibriert");
+        assert!(c["blocks"][0]["rows"].as_array().unwrap().is_empty());
     }
 
     #[test]

@@ -156,13 +156,58 @@ struct SuggestArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct GenerateArgs {
     rotation_deg: Option<[f32; 3]>,
-    params: Option<SupportParams>,
+    /// Voreinstellung fine | normal (Standard) | heavy – dieselbe wie im ORSA-Menüband
+    /// (Stützen › Fein/Normal/Schwer). `params` ändert nur die angegebenen Werte daran.
+    preset: Option<supportgen::Preset>,
+    /// Einzelwerte, die vom Preset abweichen (nur angegebene Felder zählen).
+    #[schemars(with = "Option<SupportParams>")]
+    params: Option<serde_json::Map<String, Value>>,
+}
+
+impl GenerateArgs {
+    /// Preset-Werte, darüber die angegebenen Einzelwerte (wie ORSA: Preset + eigene Änderungen).
+    fn support_params(&self) -> anyhow::Result<SupportParams> {
+        let base = self.preset.unwrap_or_default().params();
+        let Some(over) = &self.params else { return Ok(base) };
+        let mut v = serde_json::to_value(base)?;
+        if let Value::Object(m) = &mut v {
+            m.extend(over.iter().map(|(k, x)| (k.clone(), x.clone())));
+        }
+        Ok(serde_json::from_value(v)?)
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct EditArgs {
     /// Operationen in Reihenfolge; schlägt eine fehl, bleibt der alte Stand erhalten.
     ops: Vec<EditOp>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct RisksArgs {
+    /// Anzahl Zonen (schwerste zuerst, Standard 5, max. 20).
+    top: Option<usize>,
+}
+
+/// Kompakte Antwort von `support_risks`.
+fn risks_json(m: &supportgen::RiskMap, top: usize) -> Value {
+    let zones: Vec<Value> = m
+        .top(top)
+        .iter()
+        .map(|z| {
+            json!({
+                "id": z.id, "kind": z.kind, "level": z.level, "text": z.text, "value_text": z.value_text,
+                "value": z.value, "limit": z.limit, "at_mm": z.at_mm, "z_mm": z.z_mm,
+                "supports": z.supports.iter().take(10).collect::<Vec<_>>(), "fix": z.fix, "ops": z.ops,
+            })
+        })
+        .collect();
+    json!({
+        "level": m.level, "tag": m.tag(), "calibrated": m.calibrated, "rev": m.rev,
+        "red": m.count(supportgen::Level::Red), "yellow": m.count(supportgen::Level::Yellow),
+        "min_hold_pct": m.min_hold_pct, "q_min_pct": m.q_min_pct,
+        "zones": zones, "thresholds": m.thresholds,
+    })
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -512,10 +557,11 @@ oder ausdrücklich im Text); hat er schon in ORSA geklickt, gleicht es nur die S
     }
 
     #[tool(description = "Deterministische Punktstützen + Raft für die aktuelle (oder angegebene) Rotation erzeugen \
-und per Raster verifizieren. Report listet Stützen (IDs, Kontakt im Analyse-Rahmen) und ungestützte Inseln.")]
+und per Raster verifizieren. `preset` fine/normal/heavy wie im ORSA-Menüband (gleiches Preset → gleiche Stützen), \
+`params` nur für abweichende Einzelwerte. Report listet Stützen (IDs, Kontakt im Analyse-Rahmen) und ungestützte Inseln.")]
     async fn generate_supports(&self, Parameters(a): Parameters<GenerateArgs>) -> Result<CallToolResult, McpError> {
         json(
-            self.with("generate_supports", move |s| s.generate_supports(a.rotation_deg, a.params), |_, r| {
+            self.with("generate_supports", move |s| s.generate_supports(a.rotation_deg, Some(a.support_params()?)), |_, r| {
                 Push::scene(format!(
                     "{} Stützen ({} auf Modell), offene Inseln {}, längste {:.0} mm",
                     r.count, r.on_model, r.unsupported_islands.len(), r.max_support_length_mm
@@ -536,6 +582,23 @@ Danach automatische Verifikation.")]
                 Push::scene(format!("{n_ops} Änderung(en) → {} Stützen, offene Inseln {}", r.count, r.unsupported_islands.len()))
             })
             .await,
+        )
+    }
+
+    #[tool(description = "Risikokarte der aktuellen Stützen: Zonen mit Ampel (green/yellow/red), Alltagstext \
+(z. B. „Lange, dünne Stütze hinten links“), Kennzahl, Ort (at_mm, Analyse-Rahmen), Vorschlag `fix` und fertige \
+`ops` für edit_supports. Kennzahlen: Spannweite, Fläche je Spitze, Schlankheit, Halt-Quote q(z), Sichtflächen, \
+Inseln. Schwellen sind Startwerte (unkalibriert) – Ergebnis nie „druckfertig“ nennen. Rot: zuerst Preset/Parameter \
+neu generieren, sonst ≤ 10 Ops aus `ops`; Gelb nur nennen.")]
+    async fn support_risks(&self, Parameters(a): Parameters<RisksArgs>) -> Result<CallToolResult, McpError> {
+        let top = a.top.unwrap_or(5).clamp(1, 20);
+        json(
+            self.with("support_risks", |s| s.support_risks(), |_, m| {
+                let n = m.zones.len();
+                Push::status(if n == 0 { m.tag() } else { format!("{} – {n} Zone(n)", m.tag()) })
+            })
+            .await
+            .map(|m| risks_json(&m, top)),
         )
     }
 
@@ -626,7 +689,7 @@ live im ORSA-Fenster, inkl. Protokoll unten rechts.")]
     router = self.tool_router,
     name = "orsa",
     version = "0.1.0",
-    instructions = "Resin-Slicer-Werkzeuge (ORSA). Ablauf: load_from_mslicer (Modell aus ORSA; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) (in ORSA nur Vorschau; Nutzer uebernimmt, dann apply_orientation) -> generate_supports -> render (Overlays pruefen) -> edit_supports -> slice. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie ORSA). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
+    instructions = "Resin-Slicer-Werkzeuge (ORSA). Ablauf: load_from_mslicer (Modell aus ORSA; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) (in ORSA nur Vorschau; Nutzer uebernimmt, dann apply_orientation) -> generate_supports(preset) -> support_risks (Ampel, Top-Zonen mit ops) -> render (Overlays pruefen) -> edit_supports -> slice. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie ORSA). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
 )]
 impl ServerHandler for Server {}
 
@@ -670,6 +733,18 @@ mod tests {
 
     fn args(v: Value) -> AskChoiceArgs {
         serde_json::from_value(v).unwrap()
+    }
+
+    /// Preset + Einzelwerte: nur angegebene Felder weichen vom Preset ab (wie im ORSA-Menüband).
+    #[test]
+    fn generate_args_preset_with_overrides() {
+        let p = |v: Value| serde_json::from_value::<GenerateArgs>(v).unwrap().support_params().unwrap();
+        let j = |x: SupportParams| serde_json::to_value(x).unwrap();
+        assert_eq!(j(p(json!({}))), j(SupportParams::default()));
+        assert_eq!(j(p(json!({"preset": "heavy"}))), j(supportgen::Preset::Heavy.params()));
+        let mut want = supportgen::Preset::Fine.params();
+        want.spacing_mm = 3.0;
+        assert_eq!(j(p(json!({"preset": "fine", "params": {"spacing_mm": 3.0}}))), j(want));
     }
 
     #[test]

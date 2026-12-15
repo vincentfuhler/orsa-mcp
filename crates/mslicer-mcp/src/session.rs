@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slice_bridge::SliceReport;
 use std::path::{Path, PathBuf};
-use supportgen::{EditOp, SupportParams, SupportReport, SupportSet};
+use supportgen::{EditOp, RiskMap, RiskThresholds, SupportParams, SupportReport, SupportSet};
 
 use crate::live::{LiveLink, LiveScene, SceneObject};
 
@@ -26,6 +26,8 @@ pub struct Session {
     pub analysis: Option<Analysis>,
     pub supports: Option<SupportSet>,
     pub support_report: Option<SupportReport>,
+    /// Risikokarte zu `supports` (nach jedem generate/edit neu).
+    pub risks: Option<RiskMap>,
     /// Für die Ergebnis-Karten in ORSA (Netz, Lagevorschläge).
     pub mesh_info: Option<MeshInfo>,
     pub suggestions: Option<Vec<Scored>>,
@@ -49,6 +51,7 @@ struct Saved {
     analysis: Option<Analysis>,
     supports: Option<SupportSet>,
     support_report: Option<SupportReport>,
+    risks: Option<RiskMap>,
 }
 
 /// Ergebnis von `apply_orientation`.
@@ -332,6 +335,7 @@ zuerst load_from_mslicer"
                 analysis: self.analysis.clone(),
                 supports: self.supports.clone(),
                 support_report: self.support_report.clone(),
+                risks: self.risks.clone(),
             });
         }
         if let Some(c) = cosmetic {
@@ -341,6 +345,7 @@ zuerst load_from_mslicer"
         if rot != self.rotation {
             self.supports = None;
             self.support_report = None;
+            self.risks = None;
         }
         let a = analyze::analyze(self.mesh()?, rot, &params.unwrap_or_default(), &self.effective_cosmetic());
         self.rotation = rot;
@@ -367,6 +372,7 @@ zuerst load_from_mslicer"
             self.analysis = saved.analysis;
             self.supports = saved.supports;
             self.support_report = saved.support_report;
+            self.risks = saved.risks;
         }
         self.preview = false;
     }
@@ -426,6 +432,7 @@ zuerst load_from_mslicer"
         };
         self.supports = Some(set);
         self.support_report = Some(rep.clone());
+        self.update_risks()?;
         Ok(rep)
     }
 
@@ -437,7 +444,29 @@ zuerst load_from_mslicer"
         let rep = supportgen::apply_edits(mesh, &mut tmp, ops, &cosmetic, supportgen::Actor::Assistant).map_err(|e| anyhow!(e))?;
         *set = tmp; // atomar: bei Fehler bleibt der alte Stand
         self.support_report = Some(rep.clone());
+        self.update_risks()?;
         Ok(rep)
+    }
+
+    /// Risikokarte zum aktuellen Stützen-Stand neu berechnen.
+    fn update_risks(&mut self) -> Result<()> {
+        let (Some(set), Some(rep)) = (&self.supports, &self.support_report) else {
+            self.risks = None;
+            return Ok(());
+        };
+        self.risks = Some(supportgen::risks(self.mesh()?, set, rep, &RiskThresholds::default()));
+        Ok(())
+    }
+
+    /// `support_risks`: Risikokarte (berechnet sie bei Bedarf).
+    pub fn support_risks(&mut self) -> Result<RiskMap> {
+        if self.supports.is_none() {
+            bail!("Keine Stützen – zuerst generate_supports");
+        }
+        if self.risks.is_none() {
+            self.update_risks()?;
+        }
+        self.risks.clone().ok_or_else(|| anyhow!("Risikokarte nicht verfügbar"))
     }
 
     /// Rendert PNGs. Mit Stützen: Druck-Rahmen (angehoben), sonst Analyse-Rahmen.
@@ -618,6 +647,7 @@ impl Session {
             rotation_deg: Some(r),
             supports: self.supports.as_ref().map(|s| s.supports.len()),
             preview: self.preview,
+            support_set: self.supports.clone(),
         };
         Some((title, scene))
     }

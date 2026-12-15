@@ -106,7 +106,8 @@ fn tools_listed() {
             "render",
             "select_resin",
             "slice",
-            "suggest_orientations"
+            "suggest_orientations",
+            "support_risks"
         ]
     );
 }
@@ -152,6 +153,11 @@ fn supports_edit_render_slice() {
 
     let r = c.call_json("edit_supports", json!({"ops": [{"op": "remove", "id": id}, {"op": "add", "x": 0.0, "y": 0.0}]}));
     assert_eq!(r["count"].as_u64().unwrap(), n);
+
+    let k = c.call_json("support_risks", json!({"top": 3}));
+    assert!(k["tag"].as_str().unwrap().ends_with(" · unkalibriert"), "{k:#}");
+    assert!(k["zones"].as_array().unwrap().len() <= 3);
+    assert!(k["min_hold_pct"].as_f64().unwrap() > 0.0);
 
     let (err, content) = c.call("render", json!({"views": ["iso", "bottom"], "size": 256}));
     assert!(!err);

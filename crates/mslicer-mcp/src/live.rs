@@ -65,6 +65,10 @@ pub struct LiveScene {
     /// Nur Vorschau einer vorgeschlagenen Lage: ORSA lässt das Original unverändert, bis der
     /// Nutzer „Übernehmen“ klickt (bzw. `apply_preview`)
     pub preview: bool,
+    /// Stützen als Daten (Konzept Stützen v2, A2): ORSA übernimmt sie als `SupportSet` am
+    /// Original (`replaces`) statt des Stützen-Netzes; ältere GUIs ignorieren das Feld und zeigen
+    /// weiter das Netz mit Rolle `supports`.
+    pub support_set: Option<supportgen::SupportSet>,
 }
 
 pub struct LiveLink {
@@ -364,6 +368,9 @@ Sitzung beenden, dann live_view open."
         if scene.preview {
             cmd["preview"] = json!(true);
         }
+        if let Some(set) = &scene.support_set {
+            cmd["support_set"] = json!({"geometry": supportgen::GEOMETRY_VERSION, "set": set});
+        }
         if let Some((res, size)) = self.platform {
             cmd["platform"] = json!({"resolution_px": res, "size_mm": size});
         }
@@ -504,6 +511,7 @@ pub(crate) mod tests {
             rotation_deg: Some([138.0, -33.0, -76.0]),
             supports: Some(44),
             preview: true,
+            support_set: Some(supportgen::SupportSet::new([0.0; 3], Default::default())),
         };
         l.scene("Test", &scene);
         assert!(l.status().last_error.is_none(), "{:?}", l.status());
@@ -524,6 +532,8 @@ pub(crate) mod tests {
         assert_eq!(b["preview"], true);
         assert_eq!(b["rotation_deg"], json!([138.0, -33.0, -76.0]));
         assert_eq!(b["supports"], 44);
+        assert_eq!(b["support_set"]["geometry"], supportgen::GEOMETRY_VERSION);
+        assert_eq!(b["support_set"]["set"]["version"], supportgen::SUPPORT_SET_VERSION);
     }
 
     #[test]

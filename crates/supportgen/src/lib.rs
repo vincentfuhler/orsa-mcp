@@ -1,11 +1,18 @@
-//! Deterministische Punktstützen v0.
+//! Deterministische Punktstützen (Konzept Stützen v2, B-Kern).
 //!
-//! Ablauf `generate`:
-//! 1. Versetztes XY-Raster (Abstand `spacing_mm`) → senkrechter Strahl je Rasterpunkt.
-//!    Jeder Eintritt in das Modell von unten (Unterseite, flacher als `critical_angle_deg`)
-//!    bekommt eine Stütze. Landung: Raft oder – falls darunter Modell liegt – auf dem Modell.
-//! 2. Verifikation: Modell + Stützen + Raft rastern, Inseln suchen (Plattform = Halt).
+//! Ablauf `generate` (Einzelheiten in `placement.rs`):
+//! 1. Lokale tiefste Punkte (`Minimum`) und nach unten zeigende Kanten (`Edge`).
+//! 2. Überhangflächen mit weichem Bedarf `need(θ)` (1 bei `critical_angle_deg`, 0 bei
+//!    `soft_angle_deg`): dichte Kandidaten aus senkrechten Strahlen, gierig ausgedünnt mit
+//!    variablem Mindestabstand (Abstand ↑ bei steileren Flächen, gedeckelt durch den Lastnachweis).
+//! 3. Lastnachweis je Schicht: Halt-Quote q(z) = Σ Spitzenquerschnitte (Raft-Stützen mit Kontakt
+//!    ≤ z) ÷ Abzugsfläche (Querschnitt + Saugnapf). Unter `min_hold_pct` → `Peel`-Stützen im
+//!    Band darunter, danach Spitzen bis `tip_diameter_max_mm` verstärken.
+//! 4. Mindestanzahl je Insel (1/2/3 nach Fläche 1 mm über ihrem Beginn).
+//! 5. Verifikation: Modell + Stützen + Raft rastern, Inseln suchen (Plattform = Halt).
 //!    Jede Restinsel bekommt eine Stütze an ihrem Ankerpixel. Bis zu `island_passes` Runden.
+//!
+//! Prüfung: [`risk::risks`] liefert die Risikokarte (Konzept C).
 //!
 //! Eigene Herleitung (Raster-/Strahl-Ansatz); kein Code aus PrusaSlicer/UVtools (AGPL).
 //! Siehe ARCHITECTURE.md §Algorithmen für Literatur und Roadmap (Baumstützen, Querstreben).
@@ -18,13 +25,18 @@
 
 pub mod geometry;
 pub mod model;
+mod placement;
+pub mod preset;
+pub mod risk;
 #[cfg(test)]
 mod model_tests;
 
 pub use geometry::{FaceRanges, GEOMETRY_VERSION, SupportFaces, convex_hull, print_meshes, print_scene};
 pub use model::{Actor, Brace, LOCK_RADIUS_MM, Raft, SUPPORT_SET_VERSION, Source, Support, SupportDiff, SupportSet};
+pub use preset::Preset;
+pub use risk::{Fix, Level, RiskKind, RiskMap, RiskThresholds, RiskZone, risks};
 
-use analyze::{Cosmetic, Island, overhang_mask, raster::rasterize};
+use analyze::{Cosmetic, Island, raster::{Grid, rasterize}};
 use meshkit::{Mesh, V3, rays::VerticalIndex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -41,7 +53,17 @@ pub struct SupportParams {
     pub tip_penetration_mm: f32,
     /// Rasterabstand der Stützpunkte auf Überhängen (Dichte). Kleiner = dichter.
     pub spacing_mm: f32,
+    /// Bis zu dieser Neigung zur Waagrechten wird mit voller Dichte gestützt.
     pub critical_angle_deg: f32,
+    /// Weicher Bedarf: zwischen `critical_angle_deg` und diesem Winkel fällt die Dichte ab
+    /// (Abstand bis 3 × `spacing_mm`), darüber keine Flächenstützen. ≤ `critical_angle_deg` =
+    /// binäre Schwelle wie v1.
+    pub soft_angle_deg: f32,
+    /// Mindest-Halt-Quote q_min in %: Summe der Spitzenquerschnitte unterhalb ÷ Abzugsfläche
+    /// (Querschnitt + Saugnapf) je Schicht. 0 = kein Lastnachweis.
+    pub min_hold_pct: f32,
+    /// Größter Spitzen-Ø, auf den der Lastnachweis Spitzen verstärken darf.
+    pub tip_diameter_max_mm: f32,
     /// Abstand Raft-Oberkante → tiefster Modellpunkt.
     pub lift_mm: f32,
     pub raft_thickness_mm: f32,
@@ -68,6 +90,9 @@ impl Default for SupportParams {
             tip_penetration_mm: 0.25,
             spacing_mm: 2.5,
             critical_angle_deg: 40.0,
+            soft_angle_deg: 65.0,
+            min_hold_pct: 1.5,
+            tip_diameter_max_mm: 0.5,
             lift_mm: 5.0,
             raft_thickness_mm: 1.0,
             raft_margin_mm: 1.5,
@@ -78,6 +103,13 @@ impl Default for SupportParams {
             verify_voxel_mm: None,
             segments: 10,
         }
+    }
+}
+
+impl SupportParams {
+    /// Parameter-Satz einer Voreinstellung (wie [`Preset::params`]).
+    pub fn preset(p: Preset) -> Self {
+        p.params()
     }
 }
 
@@ -113,6 +145,11 @@ pub struct SupportReport {
     pub raft_size_mm: Option<[f32; 2]>,
     pub max_support_length_mm: f32,
     pub verify_voxel_mm: f32,
+    /// Kleinste Halt-Quote q(z) in % (Lastnachweis, Raft-Stützen ÷ Abzugsfläche) und ihre Höhe.
+    #[serde(default)]
+    pub min_hold_pct: Option<f32>,
+    #[serde(default)]
+    pub min_hold_z_mm: Option<f32>,
     pub warnings: Vec<String>,
     /// Liste (max. 300) – Koordinaten im Analyse-Rahmen.
     pub supports: Vec<Support>,
@@ -121,25 +158,29 @@ pub struct SupportReport {
 struct Ctx<'a> {
     m: &'a Mesh,
     idx: VerticalIndex<'a>,
-    ov: Vec<bool>,
     cos: Vec<bool>,
-    cavities: Option<(analyze::raster::Grid, Vec<Vec<u8>>)>,
+    /// Grobes Schichtraster des Modells (Hohlräume, Abzugsfläche, Inseln).
+    grid: Grid,
+    cavities: Option<Vec<Vec<u8>>>,
+}
+
+/// Rasterweite für Lastnachweis und Risikokarte (grob, ~1/200 der größten Kante, ≥ 0,2 mm).
+pub(crate) fn model_voxel(m: &Mesh) -> f32 {
+    analyze::auto_voxel(m.bounds().size()).max(0.2)
 }
 
 impl<'a> Ctx<'a> {
     fn new(m: &'a Mesh, p: &SupportParams, cos: Vec<bool>) -> Self {
-        let cavities = p.skip_closed_cavities.then(|| {
-            let v = analyze::auto_voxel(m.bounds().size()).max(0.2);
-            let g = rasterize(m, v, v, 2);
-            let mask = analyze::closed_void_mask(&g, false);
-            (g, mask)
-        });
-        Self { m, idx: VerticalIndex::new(m), ov: overhang_mask(m, p.critical_angle_deg, false, 0.05), cos, cavities }
+        let v = model_voxel(m);
+        let grid = rasterize(m, v, v, 2);
+        let cavities = p.skip_closed_cavities.then(|| analyze::closed_void_mask(&grid, false));
+        Self { m, idx: VerticalIndex::new(m), cos, grid, cavities }
     }
 
     /// Liegt die Stützsäule zwischen `lo` und `hi` (Analyse-Rahmen) in einem geschlossenen Hohlraum?
     fn in_closed_cavity(&self, x: f32, y: f32, lo: f32, hi: f32) -> bool {
-        let Some((g, mask)) = &self.cavities else { return false };
+        let Some(mask) = &self.cavities else { return false };
+        let g = &self.grid;
         let k = (((lo + hi) * 0.5) / g.layer).floor();
         let (px, py) = g.to_px(x, y);
         if k < 0.0 || px < 0 || py < 0 || px as usize >= g.w || py as usize >= g.h {
@@ -149,7 +190,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// Kandidat unter (x, y): Eintrittstreffer + Landepunkt.
-    fn probe(&self, x: f32, y: f32, z_hint: Option<f32>, need_overhang: bool) -> Option<(f32, Option<f32>, u32)> {
+    fn probe(&self, x: f32, y: f32, z_hint: Option<f32>) -> Option<(f32, Option<f32>, u32)> {
         let hits = self.idx.hits(x, y);
         let entries: Vec<usize> = (0..hits.len()).filter(|&i| hits[i].nz < 0.0).collect();
         let pick = match z_hint {
@@ -160,9 +201,6 @@ impl<'a> Ctx<'a> {
             None => entries.first().copied(),
         }?;
         let h = hits[pick];
-        if need_overhang && !self.ov[h.face as usize] {
-            return None;
-        }
         let landing = (0..pick).rev().find(|&j| hits[j].nz > 0.0).map(|j| hits[j].z);
         Some((h.z, landing, h.face))
     }
@@ -190,46 +228,20 @@ pub fn regenerate(model: &Mesh, prev: &SupportSet, p: &SupportParams, cosmetic: 
 /// Erzeugung in einen (ggf. mit gesperrten Stützen vorbelegten) Satz.
 fn generate_into(model: &Mesh, mut set: SupportSet, cosmetic: &Cosmetic) -> (SupportSet, SupportReport) {
     let p = set.params.clone();
-    let p = &p;
-    let rot_deg = set.rotation_deg;
-    let (m, _) = model.oriented(rot_deg);
-    let ctx = Ctx::new(&m, p, cosmetic.mask(model));
-    let kept: Vec<V3> = set.supports.iter().map(|s| V3::from(s.contact)).collect();
-    let mut skipped = 0;
-
-    let b = m.bounds();
-    let s = p.spacing_mm.max(0.3);
-    let row_h = s * 0.866; // versetztes (hexagonales) Raster
-    let mut row = 0;
-    let mut y = b.min[1] + row_h * 0.5;
-    while y <= b.max[1] {
-        let mut x = b.min[0] + if row % 2 == 0 { s * 0.5 } else { s };
-        while x <= b.max[0] {
-            let hits = ctx.idx.hits(x, y);
-            for i in 0..hits.len() {
-                let h = hits[i];
-                if h.nz >= 0.0 || !ctx.ov[h.face as usize] {
-                    continue;
-                }
-                if kept.iter().any(|k| (k - V3::new(x, y, h.z)).norm() < LOCK_RADIUS_MM) {
-                    continue;
-                }
-                if p.avoid_cosmetic && ctx.cos[h.face as usize] {
-                    skipped += 1;
-                    continue;
-                }
-                let landing = (0..i).rev().find(|&j| hits[j].nz > 0.0).map(|j| hits[j].z);
-                if !try_push(&mut set, &ctx, [x, y, h.z], landing, h.face, Source::Overhang) {
-                    skipped += 1;
-                }
-            }
-            x += s;
-        }
-        y += row_h;
-        row += 1;
-    }
-
-    let report = fix_islands(&mut set, &ctx, p.island_passes, skipped);
+    let (m, _) = model.oriented(set.rotation_deg);
+    let ctx = Ctx::new(&m, &p, cosmetic.mask(model));
+    let mut pl = placement::Placer::new(&set, &p);
+    pl.minima(&mut set, &ctx);
+    pl.edges(&mut set, &ctx);
+    let cands = pl.candidates(&ctx);
+    pl.overhangs(&mut set, &ctx, &cands);
+    pl.span(&mut set, &ctx);
+    pl.tip_load(&mut set, &ctx);
+    let a_peel = analyze::peel_areas(&ctx.grid, false);
+    pl.hold(&mut set, &ctx, &cands, &a_peel);
+    pl.island_minimum(&mut set, &ctx);
+    let mut report = fix_islands(&mut set, &ctx, p.island_passes, pl.skipped);
+    placement::add_hold_to_report(&mut report, &set, &a_peel, ctx.grid.layer);
     (set, report)
 }
 
@@ -268,7 +280,7 @@ fn fix_islands(set: &mut SupportSet, ctx: &Ctx, passes: u32, mut skipped: usize)
         let mut added = 0;
         for isl in islands {
             let (x, y) = (isl.anchor_mm[0], isl.anchor_mm[1]);
-            let Some((z, landing, face)) = ctx.probe(x, y, Some(isl.z_mm), false) else {
+            let Some((z, landing, face)) = ctx.probe(x, y, Some(isl.z_mm)) else {
                 skipped += 1;
                 continue;
             };
@@ -360,6 +372,8 @@ pub fn report(m: &Mesh, set: &SupportSet, skipped: usize) -> SupportReport {
         raft_size_mm: raft,
         max_support_length_mm: max_len,
         verify_voxel_mm: v,
+        min_hold_pct: None,
+        min_hold_z_mm: None,
         warnings: w,
         supports: set.supports.iter().take(300).cloned().collect(),
     }
@@ -383,7 +397,7 @@ pub fn apply_edits(
         match op {
             EditOp::Add { x, y, z, tip_diameter_mm, shaft_diameter_mm } => {
                 let (cz, landing, face) =
-                    ctx.probe(*x, *y, *z, false).ok_or(format!("Keine Unterseite unter ({x}, {y})"))?;
+                    ctx.probe(*x, *y, *z).ok_or(format!("Keine Unterseite unter ({x}, {y})"))?;
                 if !try_push(set, &ctx, [*x, *y, cz], landing, face, actor.source()) {
                     return Err(format!("Stütze bei ({x}, {y}) nicht möglich (Landung auf Modell verboten oder Spalt < 1 mm)"));
                 }
@@ -412,7 +426,7 @@ pub fn apply_edits(
             EditOp::Move { id, x, y, z } => {
                 let i = set.supports.iter().position(|s| s.id == *id).ok_or(format!("Stütze {id} existiert nicht"))?;
                 let (cz, landing, face) =
-                    ctx.probe(*x, *y, *z, false).ok_or(format!("Keine Unterseite unter ({x}, {y})"))?;
+                    ctx.probe(*x, *y, *z).ok_or(format!("Keine Unterseite unter ({x}, {y})"))?;
                 let old = set.supports.remove(i);
                 let next = set.next_id;
                 if !try_push(set, &ctx, [*x, *y, cz], landing, face, old.source) {
@@ -453,7 +467,9 @@ pub fn apply_edits(
         }
     }
     set.rev += 1;
-    Ok(report(&m, set, 0))
+    let mut r = report(&m, set, 0);
+    placement::add_hold_to_report(&mut r, set, &analyze::peel_areas(&ctx.grid, false), ctx.grid.layer);
+    Ok(r)
 }
 
 #[cfg(test)]

@@ -296,6 +296,22 @@ pub fn closed_void_mask(g: &Grid, on_plate: bool) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Abzugsfläche je Schicht in mm² (Proxy für die Abzugskraft): Querschnitt + abgeschlossene
+/// Saugnapf-Fläche – wie `CrossSection::max_peel_area_mm2`, aber in voller Auflösung (eine Zahl
+/// je Schicht von `g`). `on_plate` wie in [`AnalysisParams`].
+pub fn peel_areas(g: &Grid, on_plate: bool) -> Vec<f32> {
+    let bu = void_pass(g, true, !on_plate, true);
+    let mut cup = vec![0u32; g.layers.len()];
+    for e in &bu.events {
+        cup[e.layer] += e.area_px;
+    }
+    g.layers
+        .iter()
+        .zip(cup)
+        .map(|(l, c)| (l.iter().map(|&v| v as u32).sum::<u32>() + c) as f32 * g.px_area())
+        .collect()
+}
+
 #[derive(Default)]
 struct Acc {
     k0: usize,
