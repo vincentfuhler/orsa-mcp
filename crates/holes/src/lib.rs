@@ -42,6 +42,11 @@ impl HolePurpose {
 /// durchstößt – auch bei gewölbter oder schräger Fläche.
 pub const OVERSHOOT_MM: f32 = 1.0;
 
+/// Kleinster Durchmesser (mm), durch den Harz abläuft bzw. Luft nachströmt. Dünnere Löcher
+/// setzen sich zu (Oberflächenspannung, Bedienkonzept L1: Ø 1,5–8 mm): Vorher/Nachher wertet
+/// eine Mulde, in die nur solche Löcher münden, als nicht behoben („Loch zu klein?“).
+pub const MIN_DRAIN_DIAMETER_MM: f32 = 1.5;
+
 /// Zulässiger Durchmesser (mm) und Tiefe (mm) eines Lochs.
 pub const DIAMETER_RANGE: std::ops::RangeInclusive<f32> = 0.5..=8.0;
 pub const DEPTH_RANGE: std::ops::RangeInclusive<f32> = 0.2..=40.0;

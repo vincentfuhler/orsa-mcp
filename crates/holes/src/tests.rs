@@ -165,4 +165,12 @@ fn preview_effects_cup_down() {
     assert_eq!(cav.after.map(|x| x.0), Some(PocketKind::ResinTrap), "{cav:?}");
     assert!(cav.result_text.contains("Loch zu klein?") && cav.preview_text.contains("→ Harzfalle"), "{cav:?}");
     assert_eq!(effects::de(2510.4), "2.510");
+    // zu dünnes Loch (Ø 0,5): die Harzfalle bleibt, „Loch zu klein?“
+    let m = tm::cup();
+    let a = analysis(&m, rot);
+    let s = suggest_holes(&m, rot, &a, &Cosmetic::default());
+    let thin = Hole { diameter_mm: 0.5, ..s[0].to_hole(1, &Frame::of(&m, rot)) };
+    let (eff, _) = preview_effects(&m, rot, &[thin], &a, &Cosmetic::default()).unwrap();
+    let e = eff.iter().find(|e| e.kind == PocketKind::ResinTrap).expect("Harzfalle");
+    assert!(!e.fixed() && e.result_text.ends_with("– Loch zu klein?"), "{e:?}");
 }

@@ -136,6 +136,11 @@ pub fn zone_effects(before: &Analysis, after: &Analysis, holes: &[Hole]) -> Vec<
                 }
             }
             let ids: Vec<&Hole> = holes.iter().filter(|h| opens_into(h, p)).collect();
+            // nur zu dünne Löcher in der Mulde: Harz läuft nicht ab (Oberflächenspannung, setzt
+            // sich zu) – die Mulde bleibt, auch wenn das Raster sie geöffnet sieht
+            if !ids.is_empty() && ids.iter().all(|h| h.diameter_mm < crate::MIN_DRAIN_DIAMETER_MM) {
+                rest = Some((kind, v));
+            }
             let changed = match rest {
                 None => true,
                 Some((k, w)) => k != kind || (w - v).abs() > 0.05 * v,
