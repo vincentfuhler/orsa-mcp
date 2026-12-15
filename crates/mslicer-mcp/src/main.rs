@@ -458,8 +458,8 @@ Bei einem Modell aus ORSA erscheint eine neue Rotation dort nur als VORSCHAU (Or
                     let r = a.rotation_deg;
                     let prefix = if s.preview { "Vorschau " } else { "" };
                     Push::scene(format!(
-                        "{prefix}[{:.0}, {:.0}, {:.0}]° → Inseln {}, Überhang {:.0} mm², Saugnäpfe {}, Harzfallen {}, Hohlräume {}, max. Abzug {:.0} mm²",
-                        r[0], r[1], r[2], a.islands.count, a.overhang.area_mm2, a.suction_cups.len(), a.resin_traps.len(),
+                        "{prefix}{} → Inseln {}, Überhang {:.0} mm², Saugnäpfe {}, Harzfallen {}, Hohlräume {}, max. Abzug {:.0} mm²",
+                        cards::rot(r), a.islands.count, a.overhang.area_mm2, a.suction_cups.len(), a.resin_traps.len(),
                         a.closed_cavities.len(), a.cross_section.max_peel_area_mm2
                     ))
                 },
@@ -486,9 +486,9 @@ oder ausdrücklich im Text); hat er schon in ORSA geklickt, gleicht es nur die S
             self.with_live("apply_orientation", move |s, live| s.resolve_preview(live, discard), |_, o| {
                 let r = o.rotation_deg;
                 if o.discarded {
-                    Push::status(format!("Vorschau verworfen – Lage [{:.0}, {:.0}, {:.0}]°", r[0], r[1], r[2])).with_cards()
+                    Push::status(format!("Vorschau verworfen – Lage {}", cards::rot(r))).with_cards()
                 } else {
-                    Push::scene(format!("Lage übernommen [{:.0}, {:.0}, {:.0}]°", r[0], r[1], r[2]))
+                    Push::scene(format!("Lage übernommen {}", cards::rot(r)))
                 }
             })
             .await,
@@ -503,7 +503,7 @@ oder ausdrücklich im Text); hat er schon in ORSA geklickt, gleicht es nur die S
                 let top: Vec<String> = v
                     .iter()
                     .take(3)
-                    .map(|o| format!("#{} [{:.0}, {:.0}, {:.0}]° Score {:.2}", o.rank, o.rotation_deg[0], o.rotation_deg[1], o.rotation_deg[2], o.score))
+                    .map(|o| format!("#{} {} Score {:.2}", o.rank, cards::rot(o.rotation_deg), o.score))
                     .collect();
                 Push::status(format!("{} Vorschläge – {}", v.len(), top.join(" · "))).with_cards()
             })

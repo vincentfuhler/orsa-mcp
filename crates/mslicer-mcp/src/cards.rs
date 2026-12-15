@@ -13,8 +13,10 @@ fn de(x: f32, decimals: usize) -> String {
     format!("{x:.decimals$}").replace('.', ",")
 }
 
-fn rot(r: [f32; 3]) -> String {
-    format!("{}° / {}° / {}°", de(r[0], 0), de(r[1], 0), de(r[2], 0))
+/// Drehung „138,5° / −33,0° / −76,0°“ wie in ORSA (eine Nachkommastelle, Komma, echtes
+/// Minuszeichen, keine „−0,0°“).
+pub(crate) fn rot(r: [f32; 3]) -> String {
+    r.map(|x| format!("{}°", de((x * 10.0).round() / 10.0 + 0.0, 1)).replace('-', "−")).join(" / ")
 }
 
 fn row(a: &str, b: impl Into<String>) -> Value {
@@ -170,7 +172,8 @@ mod tests {
     #[test]
     fn german_numbers() {
         assert_eq!(de(26.61, 1), "26,6");
-        assert_eq!(rot([138.45, -33.0, -75.98]), "138° / -33° / -76°");
+        assert_eq!(rot([138.45, -33.0, -75.98]), "138,5° / −33,0° / −76,0°");
+        assert_eq!(rot([43.46, 13.71, -0.04]), "43,5° / 13,7° / 0,0°");
     }
 
     #[test]

@@ -604,7 +604,7 @@ impl Session {
         }
         let sup = self.supports.as_ref().map(|s| format!(" · {} Stützen", s.supports.len())).unwrap_or_default();
         let prefix = if self.preview { "Vorschau · " } else { "" };
-        let title = format!("{prefix}{name} · Rotation [{:.0}, {:.0}, {:.0}]°{sup}", r[0], r[1], r[2]);
+        let title = format!("{prefix}{name} · Rotation {}{sup}", crate::cards::rot(r));
         let scene = LiveScene {
             objects: objs,
             rotation_deg: Some(r),
