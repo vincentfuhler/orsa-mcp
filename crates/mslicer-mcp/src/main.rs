@@ -478,7 +478,7 @@ Bei einem Modell aus ORSA erscheint eine neue Rotation dort nur als VORSCHAU (Or
     }
 
     #[tool(description = "Lage-Vorschau aus analyze übernehmen (ORSA dreht das Original, legt es auf die Platte, \
-⌘Z-Eintrag) bzw. mit discard:true verwerfen. Aufrufen, wenn der Nutzer zugestimmt hat (Chat-Antwort „Übernehmen …“ \
+⌘Z-Eintrag) bzw. mit discard:true verwerfen. Aufrufen, wenn der Nutzer zugestimmt hat (Nachricht „Lage A übernommen“ bzw. „Lage übernommen“, mit discard:true bei „… verworfen“, \
 oder ausdrücklich im Text); hat er schon in ORSA geklickt, gleicht es nur die Sitzung an. Danach generate_supports.")]
     async fn apply_orientation(&self, Parameters(a): Parameters<ApplyOrientationArgs>) -> Result<CallToolResult, McpError> {
         let discard = a.discard.unwrap_or(false);
