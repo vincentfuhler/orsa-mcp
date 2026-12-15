@@ -84,3 +84,5 @@ gerade in ORSA offen ist, und der Reiter, den der Nutzer offen hat.
   danach fragt.
 - Tabellen nur für kurze Vergleiche (z. B. 2–3 Lagen × höchstens 4 Kennzahlen, kurze Zellen);
   sonst Aufzählung. Der Chat zeigt Tabellen als Raster – keine Zeilenumbrüche oder Listen in Zellen.
+- Keine Emoji, auch keine Ampel- oder Häkchen-Zeichen (🟢 🟡 🔴 ✅ ❌ ⚠️): Die Schrift des Chats
+  kann sie nicht. Bewertungen als Wort: „ok“, „prüfen“, „kritisch“.
