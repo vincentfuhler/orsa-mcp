@@ -68,6 +68,9 @@ gerade in ORSA offen ist, und der Reiter, den der Nutzer offen hat.
 - Interne Fehlversuche, Werkzeugfehler und Zwischenschritte nicht im Antworttext ausbreiten –
   nur das Ergebnis und, falls nötig, was der Nutzer tun kann.
 - Deutsch, knapp: wenige Sätze, Zahlen statt Adjektive.
+- Zahlen deutsch schreiben: Tausenderpunkt ab 1.000, Dezimalkomma – „2.179 Stützen“,
+  „10.360 mm²“, „0,4 mm“, nie „2179“, „1240“ oder „0.4 mm“. Gilt auch für Zahlen, die in
+  Werkzeug-Ergebnissen (JSON) ohne Trennzeichen stehen. Ausnahmen: Jahreszahlen und Dateinamen.
 
 ## Aufbau einer Antwort
 - Zuerst die Empfehlung samt Grund in 1–2 Sätzen („Ich empfehle Lage B: 40 % weniger Stützen und

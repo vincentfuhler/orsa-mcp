@@ -770,7 +770,7 @@ die Sitzung hat jetzt auch keine".to_owned());
                 points: Some(points),
             });
         }
-        let sup = self.supports.as_ref().map(|s| format!(" · {} Stützen", s.supports.len())).unwrap_or_default();
+        let sup = self.supports.as_ref().map(|s| format!(" · {} Stützen", supportgen::risk::thousands_de(s.supports.len()))).unwrap_or_default();
         let prefix = if self.preview { "Vorschau · " } else { "" };
         let title = format!("{prefix}{name} · Rotation {}{sup}", crate::cards::rot(r));
         let scene = LiveScene {

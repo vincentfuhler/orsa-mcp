@@ -372,7 +372,7 @@ impl Server {
 /// Statuszeile nach dem Laden eines Modells.
 fn loaded(i: &MeshInfo) -> Push {
     let s = i.size_mm;
-    Push::scene(format!("{} Dreiecke, {:.1} × {:.1} × {:.1} mm{}", i.triangles, s[0], s[1], s[2],
+    Push::scene(format!("{} Dreiecke, {:.1} × {:.1} × {:.1} mm{}", supportgen::risk::thousands_de(i.triangles as usize), s[0], s[1], s[2],
         if i.warnings.is_empty() { String::new() } else { format!(" – {} Warnung(en)", i.warnings.len()) }))
 }
 
@@ -633,7 +633,7 @@ Danach automatische Verifikation.")]
         let n_ops = a.ops.len();
         json_noted(
             self.with_sync("edit_supports", move |s| s.edit_supports(&a.ops), move |_, r| {
-                Push::scene(format!("{n_ops} Änderung(en) → {} Stützen, offene Inseln {}", r.count, r.unsupported_islands.len()))
+                Push::scene(format!("{n_ops} Änderung(en) → {} Stützen, offene Inseln {}", supportgen::risk::thousands_de(r.count as usize), r.unsupported_islands.len()))
             })
             .await,
         )
@@ -695,7 +695,7 @@ Verweigert, solange ungestützte Inseln existieren.")]
     async fn slice(&self, Parameters(a): Parameters<SliceArgs>) -> Result<CallToolResult, McpError> {
         json_noted(
             self.with_sync("slice", move |s| s.slice(a.profile.as_deref().unwrap_or("mslicer"), &a.out, a.offset_mm), |_, r| Push {
-                status: format!("{} Schichten, {:.0} min, {:.1} ml → {}", r.layers, r.print_time_min, r.resin_ml, r.output),
+                status: format!("{} Schichten, {:.0} min, {:.1} ml → {}", supportgen::risk::thousands_de(r.layers as usize), r.print_time_min, r.resin_ml, r.output),
                 scene: false,
                 sliced: Some(r.output.clone().into()),
                 cards: false,

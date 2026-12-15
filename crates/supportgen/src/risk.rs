@@ -334,7 +334,7 @@ impl Raw {
             ),
             RiskKind::Slender => {
                 let d = self.supports.first().and_then(|&id| set.get(id)).map_or(0.0, |s| s.shaft_diameter_mm);
-                let what = if n > 1 { format!("{n} lange, dünne Stützen") } else { "Lange, dünne Stütze".into() };
+                let what = if n > 1 { format!("{} lange, dünne Stützen", thousands_de(n)) } else { "Lange, dünne Stütze".into() };
                 (format!("{what} {loc}"), format!("{} mm lang, Ø {} mm", de(self.aux, 0), de(d, 1)))
             }
             RiskKind::Hold => (
@@ -342,7 +342,7 @@ impl Raw {
                 format!("Halt {} % statt {} %", de(self.value, 2), de(q_min, 1)),
             ),
             RiskKind::Cosmetic => {
-                let what = if n > 1 { format!("{n} Stützen") } else { "Stütze".into() };
+                let what = if n > 1 { format!("{} Stützen", thousands_de(n)) } else { "Stütze".into() };
                 (format!("{what} auf einer Sichtfläche {loc}"), "Narbe sichtbar".into())
             }
             RiskKind::Island => (
@@ -351,7 +351,8 @@ impl Raw {
             ),
             RiskKind::FlatUnderside => (
                 FLAT_UNDERSIDE_DE.to_owned(),
-                format!("{} mm² flach, {} Stützen", thousands_de(self.value.round() as usize), thousands_de(set.supports.len())),
+                // Stützenzahl steht in der Halt-Karte schon im Block „Stützen“ (jede Kennzahl einmal)
+                format!("{} mm² flach", thousands_de(self.value.round() as usize)),
             ),
         };
         RiskZone {
@@ -483,9 +484,16 @@ pub fn place_de(at: [f32; 3], b: &Aabb) -> String {
     }
 }
 
-/// Zahl mit Komma.
+/// Zahl mit Komma und Tausenderpunkt („10.360“, „1.234,5“).
 fn de(x: f32, decimals: usize) -> String {
-    format!("{:.*}", decimals, x).replace('.', ",")
+    let text = format!("{:.*}", decimals, x.abs());
+    let (int, frac) = text.split_once('.').map_or((text.as_str(), None), |(i, f)| (i, Some(f)));
+    let sign = if x < 0.0 && text.bytes().any(|b| (b'1'..=b'9').contains(&b)) { "-" } else { "" };
+    let int = thousands_de(int.parse().unwrap_or(0));
+    match frac {
+        Some(f) => format!("{sign}{int},{f}"),
+        None => format!("{sign}{int}"),
+    }
 }
 
 /// Ganze Zahl mit Tausenderpunkt („2.179“).
@@ -946,12 +954,12 @@ mod tests {
     #[test]
     fn large_flat_underside_suggests_tilt() {
         let m = cuboid(V3::zeros(), V3::new(40.0, 30.0, 3.0));
-        let (set, map) = run(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let (_, map) = run(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
         let z = map.flat_underside().expect("flache Unterseite");
         assert_eq!(z.level, Level::Yellow);
         assert_eq!(z.text, FLAT_UNDERSIDE_DE);
         assert!((z.value - 1200.0).abs() < 1.0, "{}", z.value);
-        assert_eq!(z.value_text, format!("1.200 mm² flach, {} Stützen", thousands_de(set.supports.len())));
+        assert_eq!(z.value_text, "1.200 mm² flach");
         assert!(matches!(z.fix, Fix::Tilt) && z.ops.is_empty());
         assert!(z.supports.len() > 100, "{}", z.supports.len());
         assert!(map.level >= Level::Yellow);
@@ -980,6 +988,11 @@ mod tests {
         assert!(risks(&corner, &set, &r, &any).flat_underside().is_none());
         assert_eq!(thousands_de(2179), "2.179");
         assert_eq!(thousands_de(12), "12");
+        assert_eq!(de(10360.4, 0), "10.360");
+        assert_eq!(de(1234.56, 1), "1.234,6");
+        assert_eq!(de(0.5, 2), "0,50");
+        assert_eq!(de(-1234.0, 0), "-1.234");
+        assert_eq!(de(-0.01, 0), "0");
     }
 
     /// Ausgedünnte Unterseite: freie Überhänge zwischen den Stützen.
