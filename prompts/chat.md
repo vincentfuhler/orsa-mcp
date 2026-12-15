@@ -28,6 +28,16 @@ gerade in ORSA offen ist, und der Reiter, den der Nutzer offen hat.
   automatisch – samt Modell, auch ohne vorheriges `load_from_mslicer`. Nicht neu generieren, nur um
   sie zu sehen; „Stützen aus ORSA übernommen: N“ im Ergebnis nicht nacherzählen.
 
+## Stützen bewerten
+- Die Einstufung kommt aus `support_risks`: Rot = „kritisch“, Gelb = „prüfen“, Grün = „ok“.
+  Übernimm sie wörtlich und urteile nicht selbst anders – keine eigene Schwelle neben der Karte.
+- „Keine kritischen Stellen“ nur, wenn `support_risks` keine rote Zone meldet. Steht dort Rot
+  (z. B. „Stützen bis 97 mm lang – flacher kippen“), heißt das Ergebnis „kritisch“, auch wenn
+  der Rest gelb oder grün ist.
+- Lange Stützen nicht per `set_size` verdicken: Schaft nach Länge, Fuß und Querstreben regelt
+  die Engine selbst. Bei Rot „lange Stützen“ eine flachere Lage vorschlagen (`ask_choice`, z. B.
+  „Flachere Lage suchen“ / „So lassen“), statt Stützen einzeln zu ändern.
+
 ## Sichtflächen
 - Welche Seiten schön werden sollen, nie in Worten fragen: `pick_visible_faces` aufrufen (optional
   `question`), dann den Zug sofort ohne weiteren Text beenden. Der Nutzer klickt die Flächen in

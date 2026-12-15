@@ -3,8 +3,9 @@
 //! Eine Quelle für Claude (`generate_supports` mit `preset`) und das Menüband in ORSA
 //! („Stützen generieren“): gleiches Preset → gleiche [`SupportParams`] → gleiches `SupportSet`.
 //! `Normal` ist genau [`SupportParams::default`]. Die Werte sind Startwerte (B5): weicher Bedarf
-//! `critical/soft_angle_deg`, Mindest-Halt `min_hold_pct`, größte Spitze `tip_diameter_max_mm`;
-//! Schlankheit/Querstreben folgen mit Paket 8.
+//! `critical/soft_angle_deg`, Mindest-Halt `min_hold_pct`, größte Spitze `tip_diameter_max_mm`,
+//! Querstreben ab `brace_min_length_mm` (20/15/12 mm). Schlankheit `slenderness_max` einheitlich 25
+//! (Grün-Grenze der Risikokarte; B5 nannte 35/30/25, siehe `SupportParams::default`).
 
 use crate::SupportParams;
 use schemars::JsonSchema;
@@ -39,6 +40,7 @@ impl Preset {
                 min_hold_pct: 1.0,
                 tip_diameter_max_mm: 0.35,
                 lift_mm: 4.0,
+                brace_min_length_mm: 20.0,
                 ..d
             },
             Preset::Normal => d,
@@ -52,6 +54,7 @@ impl Preset {
                 min_hold_pct: 2.5,
                 tip_diameter_max_mm: 0.7,
                 lift_mm: 6.0,
+                brace_min_length_mm: 12.0,
                 ..d
             },
         }

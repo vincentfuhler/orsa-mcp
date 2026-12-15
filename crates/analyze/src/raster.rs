@@ -1,7 +1,7 @@
 //! Eigener, grober Schicht-Rasterisierer (Nonzero-Winding, robust bei überlappenden Hüllen,
 //! z. B. Modell + Stützen). Für Analyse gedacht, nicht für die Druckdatei – die kommt von mslicer.
 
-use meshkit::Mesh;
+use meshkit::{Mesh, V3};
 use rayon::prelude::*;
 
 pub struct Grid {
@@ -98,6 +98,11 @@ fn raster_layer(
         let mut c = 0;
         for (i, j) in [(0, 1), (1, 2), (2, 0)] {
             if (d[i] >= 0.0) != (d[j] >= 0.0) {
+                // Von der „kleineren“ Ecke aus interpolieren: Nachbardreiecke liefern für ihre
+                // gemeinsame Kante bitgleich denselben Punkt (sonst fehlen bei schrägen Kanten
+                // einzelne Zeilen – Löcher bzw. Schein-Inseln, z. B. an Querstreben).
+                let key = |v: V3| (v.z, v.x, v.y);
+                let (i, j) = if key(t[i]) <= key(t[j]) { (i, j) } else { (j, i) };
                 let s = d[i] / (d[i] - d[j]);
                 let p = t[i] + (t[j] - t[i]) * s;
                 if c < 2 {

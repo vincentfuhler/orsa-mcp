@@ -131,11 +131,26 @@ Würfel: 1 Spitze → q = 0,04 % (rot); 40 Spitzen → 1,7 % (grün). Referenz: 
 | Größe | Regel (Startwerte) |
 |---|---|
 | Spitzen-Ø | Einzugsfläche `A_trib` (Überhang-Samples dem nächsten Kontakt zuordnen): `tip_d = clamp(sqrt(4·q_min·A_trib/π), d_min, d_max)` → 6,25 mm² ↦ 0,35 mm |
-| Schaft-Ø | Schlankheit `λ = L_eff/shaft_d ≤ λ_max` → `shaft_d = max(preset, L_eff/λ_max)` |
-| Querstreben | ab L > 15 mm: Nachbarn 2–8 mm, Strebe alle 8 mm Höhe; `L_eff` = Strebenabstand |
-| Fuß | `base_d = max(2,0; 2,2·shaft_d)`; Raft-Rand bleibt |
+| Schaft-Ø | Schlankheit `λ = L_eff/shaft_d ≤ λ_max` (25) → `shaft_d = max(bisher, L_eff/λ_max)`, auf 0,05 mm aufgerundet; `L_eff` = größte freie Länge zwischen Landung, Strebenknoten und Kontakt. Wächst nur: `SetSize` darf dicker, nie dünner als die Regel; `generate` beginnt beim Preset |
+| Querstreben | ab L > `brace_min_length_mm` (Preset), siehe Streben-Schema unten; nach jeder Änderung neu erzeugt, nicht editierbar, nur über Stützen-IDs verknüpft |
+| Fuß | `base_d = max(base_diameter_mm; 2,0; 2,2·shaft_d)` – von der Geometrie immer erzwungen (auch Claude-Edits, alte Daten); Raft-Rand bleibt |
+| Raft | je Fuß-Gruppe eine konvexe Hülle statt einer Hülle um alle Füße, siehe unten |
 | Mindestanzahl je Insel | A < 1 mm² → 1; < 4 mm² → 2; sonst 3 (nicht kollinear) |
 | Steile Kontakte (θ > 45°) | `tip_dir` = −Normale, Knie, dann senkrecht (gegen Abrutschen) |
+
+**Streben-Schema (umgesetzt, `supportgen::braces`, Startwerte):**
+1. Lange Stützen (L > `brace_min_length_mm`), längste zuerst: Eine Stütze höchstens 3 mm neben einem Knoten wird **Hänger**, sonst **Knoten**. In dichten Feldern ist so etwa jede zweite bis dritte Stütze Knoten.
+2. Knoten: je Gruppe ein **minimaler Spannbaum** über Kanten von 2–8 mm (im Mittel 1 Partner). Dazu je Gruppe ⌈Knoten/10⌉ **Querkanten**: Richtung ≥ 45° gegen alle Baumkanten an beiden Enden, Mitten ≥ 15 mm auseinander. Ein Baum allein kann eine Linie sein (quer dazu frei); etwa eine Querkante je 40 mm Feld bindet die Gruppe flächig und kostet ~10 % mehr Streben.
+3. Je Kante **Zickzack**: eine Diagonale je 8-mm-Feld, abwechselnd a→b und b→a. Das ist ein Warren-Fachwerk mit den Schäften als Gurten; bei ≤ 8 mm Abstand ist jede Diagonale ≥ 45° steil, also selbsttragend. Je Schaft ein Knoten alle 16 mm → λ ≤ ~20 bei 0,9 mm. **Keine waagrechten Streben:** Das Zickzack ist schon ein Dreiecksverband; eine Waagrechte wäre eine freitragende Brücke und kostet Harz, ohne die Knotenabstände zu verkürzen.
+4. Hänger: am nächsten Knoten (2–8 mm) mit einer ansteigenden Diagonale in jedem zweiten Feld (Knoten am Hänger alle 16 mm). Ohne Knoten in Reichweite: Schaft nach λ.
+5. Knoten auf gemeinsamem Höhenraster ab Raft-Oberkante + 1,5 mm. Streben-Ø 0,7 · Preset-Schaft (≥ 0,5 mm). Eine Strebe, die dem Modell näher als 0,5 mm kommt (Modellraster), entfällt.
+
+Richtwert: Streben ≈ 0,6–0,7 × lange Stützen × Felder (≤ 1,5 × lange Stützen × Felder/2). Tablett 100×70×20 in Lage A: 1.647 Stützen, 1.404 lang, 3.559 Streben (vorher als X mit 2 Partnern: 13.270).
+
+**Raft je Gruppe (umgesetzt, `geometry::raft_outlines`):**
+- Pads = Fuß-Radius + Rand. Zwei Füße sind Nachbarn, wenn der Spalt zwischen ihren Pads ≤ 2 mm ist. Begründung: Engere Spalte sind kaum zu reinigen, eine gemeinsame Platte hält besser als Einzelpads.
+- Gruppen entstehen nach Kruskal, kürzeste Abstände zuerst. Vereinigt wird nur, wenn die gemeinsame Hülle kaum wächst: Zuwachs ≤ Steg über den Spalt + ¼ der kleineren Hülle. Gerade Reihen und Felder werden eine Platte; L- und Ring-Formen zerfallen in mehrere Hüllen (kein Teppich über leerer Grundfläche).
+- Einzelne Füße bekommen ein rundes Pad (12-Eck).
 
 ### B5 Presets
 
@@ -146,10 +161,12 @@ Würfel: 1 Spitze → q = 0,04 % (rot); 40 Spitzen → 1,7 % (grün). Referenz: 
 | s0 | 2,0 | 2,5 | 2,5 |
 | θ_crit / θ_soft | 40/65 | 40/65 | 45/70 |
 | q_min | 1,0 % | 1,5 % | 2,5 % |
-| λ_max / Streben ab | 35 / 20 mm | 30 / 15 mm | 25 / 12 mm |
+| λ_max / Streben ab | 25 / 20 mm | 25 / 15 mm | 25 / 12 mm |
 | lift | 4 | 5 | 6 |
 
 `SupportParams { preset: Preset, ..overrides }` – Claude wählt Preset, ändert nur einzelne Werte.
+
+λ_max = 25 für alle Presets (ursprünglich 35/30/25): Die Risikokarte (C1) färbt Schlankheit > 25 gelb. Mit einem höheren λ_max würde die Engine selbst gelbe Zonen erzeugen, und Claude würde Schäfte per `SetSize` verdicken. 8 mm Feld bzw. 16 mm Knotenabstand bleiben bei 0,9 mm Schaft weit darunter (8,9 bzw. 17,8). Fein (0,6 mm) braucht bei 16 mm Knotenabstand rechnerisch 0,65 mm; das regelt der Schaft nach Länge.
 
 ### B6 Testfälle (`testmodels`, je Preset Normal)
 
@@ -170,6 +187,7 @@ Würfel: 1 Spitze → q = 0,04 % (rot); 40 Spitzen → 1,7 % (grün). Referenz: 
 | Kragarm/Spannweite: max. Abstand Überhang-Pixel → nächster Halt (Distanztransformation je Schicht) | ≤ 1,5 mm | ≤ 3 mm | > 3 mm |
 | Fläche je Spitze `A_trib / A_tip` (≙ 1/q lokal) | ≤ 70 | ≤ 130 | > 130 |
 | Schlankheit `L_eff/shaft_d` | ≤ 25 | ≤ 40 | > 40 |
+| Lange Stützen (Kontakt → Landung, auch mit Streben; aus CLAUDE.md) | < 40 mm | 40–60 mm | > 60 mm → kippen |
 | Halt-Quote q(z) in kritischer Höhe | ≥ q_min | ≥ q_min/2 | < q_min/2 |
 | Kontakt auf Sichtfläche | 0 | – | > 0 (ohne Zustimmung) |
 | Insel ohne Halt | 0 | – | > 0 |

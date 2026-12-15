@@ -46,6 +46,55 @@ pub fn cup() -> Mesh {
     lathe(&[(0.0, 0.0), (12.0, 0.0), (12.0, 20.0), (10.0, 20.0), (10.0, 2.0), (0.0, 2.0)], SEG)
 }
 
+/// Flache Schale (Tablett) `w × d × h`, Wand und Boden `wall` dick, Öffnung nach +Z – ein
+/// geschlossener Körper mit rechteckiger Mulde (Boden außen bei z = 0).
+pub fn tray(w: f32, d: f32, h: f32, wall: f32) -> Mesh {
+    let v = |x: f32, y: f32, z: f32| V3::new(x, y, z);
+    let (a, b) = (wall, wall);
+    let vertices = vec![
+        // 0–3 außen unten, 4–7 außen oben, 8–11 innen oben, 12–15 innen Boden
+        v(0.0, 0.0, 0.0),
+        v(w, 0.0, 0.0),
+        v(w, d, 0.0),
+        v(0.0, d, 0.0),
+        v(0.0, 0.0, h),
+        v(w, 0.0, h),
+        v(w, d, h),
+        v(0.0, d, h),
+        v(a, b, h),
+        v(w - a, b, h),
+        v(w - a, d - b, h),
+        v(a, d - b, h),
+        v(a, b, wall),
+        v(w - a, b, wall),
+        v(w - a, d - b, wall),
+        v(a, d - b, wall),
+    ];
+    // Viereck (CCW von außen gesehen) → zwei Dreiecke
+    let mut faces = Vec::new();
+    let mut quad = |q: [u32; 4]| {
+        faces.push([q[0], q[1], q[2]]);
+        faces.push([q[0], q[2], q[3]]);
+    };
+    quad([0, 3, 2, 1]); // Boden außen (−z)
+    quad([0, 1, 5, 4]); // −y
+    quad([1, 2, 6, 5]); // +x
+    quad([2, 3, 7, 6]); // +y
+    quad([3, 0, 4, 7]); // −x
+    // Rand oben (+z): Ring zwischen außen und innen
+    quad([4, 5, 9, 8]);
+    quad([5, 6, 10, 9]);
+    quad([6, 7, 11, 10]);
+    quad([7, 4, 8, 11]);
+    // Innenwände (zur Mulde hin)
+    quad([8, 9, 13, 12]);
+    quad([9, 10, 14, 13]);
+    quad([10, 11, 15, 14]);
+    quad([11, 8, 12, 15]);
+    quad([12, 13, 14, 15]); // Muldenboden (+z)
+    Mesh::new(vertices, faces)
+}
+
 /// Rotationskörper aus einem (r, z)-Profil, das bei r=0 beginnt und endet.
 pub fn lathe(profile: &[(f32, f32)], seg: u32) -> Mesh {
     use std::f32::consts::TAU;
@@ -110,5 +159,10 @@ mod tests {
         let cup = cup();
         let expect = std::f32::consts::PI * (144.0 * 20.0 - 100.0 * 18.0);
         assert!((cup.volume() - expect).abs() / expect < 0.01, "{}", cup.volume());
+        let t = tray(100.0, 70.0, 20.0, 2.0);
+        let e = t.edge_report();
+        assert!(e.watertight && e.inconsistent_edges == 0, "tray: {e:?}");
+        let expect = 100.0 * 70.0 * 20.0 - 96.0 * 66.0 * 18.0;
+        assert!((t.volume() - expect).abs() / expect < 1e-3, "{}", t.volume());
     }
 }

@@ -6,6 +6,7 @@
 //! | Spannweite | je Schicht: neu hinzukommende Modellpixel (ohne Modell darunter) → Abstand zum nächsten Halt (Modell darunter oder Stützenspitze), exakte euklidische Distanztransformation (Felzenszwalb & Huttenlocher 2012) |
 //! | Fläche je Spitze | Unterseiten (θ < `soft_angle_deg`) fein abgetastet, projizierte Fläche dem nächsten Kontakt zugeordnet ÷ Spitzenquerschnitt (≙ 1/q lokal) |
 //! | Schlankheit | freie Länge (Kontakt → Landung bzw. Querstrebe) ÷ Schaft-Ø |
+//! | Lange Stützen | längste Stütze Kontakt → Landung (mm), auch mit Querstreben |
 //! | Halt-Quote | q(z) wie im Lastnachweis der Erzeugung |
 //! | Sichtfläche | Kontakte auf Sichtflächen, nicht vom Nutzer gesperrt |
 //! | Inseln | Verifikation (Report) |
@@ -70,6 +71,8 @@ pub enum RiskKind {
     TipLoad,
     /// Freie Länge ÷ Schaft-Ø.
     Slender,
+    /// Lange Stützen (Kontakt → Landung, mm): kippeln/schwingen auch verstrebt – flacher kippen.
+    LongSupport,
     /// Halt-Quote q(z) in % (Lastnachweis).
     Hold,
     /// Kontakte auf Sichtflächen (ohne Zustimmung).
@@ -103,7 +106,7 @@ pub enum Fix {
     AddNear { x: f32, y: f32, z: f32 },
     /// Spitze bzw. Schaft dieser Stützen verstärken.
     Thicken { ids: Vec<u32> },
-    /// Querstreben zwischen diesen Stützen (noch nicht automatisch).
+    /// Querstreben zwischen diesen Stützen (erzeugt die Engine selbst; derzeit nicht vorgeschlagen).
     Brace { ids: Vec<u32> },
     /// Lage ändern (Kippen) oder anderes Preset.
     Tilt,
@@ -125,6 +128,9 @@ pub struct RiskThresholds {
     pub area_per_tip: [f32; 2],
     /// Schlankheit (freie Länge ÷ Schaft-Ø): Gelb über `[0]`, Rot über `[1]`.
     pub slenderness: [f32; 2],
+    /// Länge der längsten Stütze (mm): Gelb ab `[0]`, Rot über `[1]` – mit und ohne Streben
+    /// (die Länge selbst ist das Risiko, nicht nur die Schlankheit).
+    pub support_length_mm: [f32; 2],
     /// Halt-Quote als Vielfaches von `min_hold_pct`: Gelb unter `[0]`, Rot unter `[1]`.
     pub hold_of_min: [f32; 2],
     /// Flache Unterseite: Neigung gegen die Waagrechte (Grad), bis zu der eine nach unten
@@ -153,6 +159,9 @@ impl Default for RiskThresholds {
             span_mm: [1.5, 3.0],
             area_per_tip: [70.0, 130.0],
             slenderness: [25.0, 40.0],
+            // aus CLAUDE.md (`max_support_length_mm`: OK < 40, Handeln bis 60, > 60 Abbruch),
+            // unkalibriert
+            support_length_mm: [40.0, 60.0],
             hold_of_min: [1.0, 0.5],
             // Startwerte, unkalibriert: Der 20-mm-Testwürfel (400 mm², ~90 Stützen) ist der
             // Normalfall „flach gestützt“ und bleibt grün; ab ~25 × 25 mm (600 mm², > 100
@@ -350,6 +359,7 @@ fn risks_impl(model: &Mesh, set: &SupportSet, report: &SupportReport, analysis: 
     }
     tip_load(&m, set, th, &mut raw);
     slender(set, th, &mut raw);
+    long_supports(set, th, &mut raw);
     let a_peel = analyze::peel_areas(&g, false);
     let q_min_pct = if set.params.min_hold_pct > 0.0 { set.params.min_hold_pct } else { crate::SupportParams::default().min_hold_pct };
     let prof = placement::hold_profile(set, &a_peel, g.layer);
@@ -409,7 +419,7 @@ fn severity(z: &RiskZone) -> f32 {
         RiskKind::Hold => z.limit[0] / z.value.max(1e-6),
         RiskKind::Cosmetic | RiskKind::Island => 10.0 + z.supports.len() as f32,
         // Kippen behebt meist auch die übrigen gelben Zonen: vor ihnen nennen
-        RiskKind::FlatUnderside | RiskKind::PeelArea => 10.0 + z.value / z.limit[0].max(1e-6),
+        RiskKind::FlatUnderside | RiskKind::PeelArea | RiskKind::LongSupport => 10.0 + z.value / z.limit[0].max(1e-6),
         // Saugnapf, Hohlraum, Harzfalle: Stützen helfen nicht – vor allen anderen nennen
         RiskKind::SuctionCup | RiskKind::ClosedVoid | RiskKind::ResinTrap => 1000.0 + z.value / z.limit[0].max(1e-6),
         _ => z.value / z.limit[0].max(1e-6),
@@ -469,6 +479,12 @@ impl Raw {
                 let d = self.supports.first().and_then(|&id| set.get(id)).map_or(0.0, |s| s.shaft_diameter_mm);
                 let what = if n > 1 { format!("{} lange, dünne Stützen", thousands_de(n)) } else { "Lange, dünne Stütze".into() };
                 (format!("{what} {loc}"), format!("{} mm lang, Ø {} mm", de(self.aux, 0), de(d, 1)))
+            }
+            RiskKind::LongSupport => {
+                let mm = de(self.value, 0);
+                let text = if n > 1 { format!("Stützen bis {mm} mm lang – flacher kippen") } else { format!("Stütze {mm} mm lang – flacher kippen") };
+                let what = if n > 1 { format!("{} Stützen", thousands_de(n)) } else { "1 Stütze".into() };
+                (text, format!("{what} über {} mm", de(self.limit[0], 0)))
             }
             RiskKind::Hold => (
                 format!("Zu wenig Halt in {} mm Höhe", de(self.at[2], 0)),
@@ -1016,18 +1032,7 @@ fn tip_load(m: &Mesh, set: &SupportSet, th: &RiskThresholds, out: &mut Vec<Raw>)
 
 /// Schlankheit je Stütze (freie Länge zwischen Kontakt, Querstreben und Landung).
 fn slender(set: &SupportSet, th: &RiskThresholds, out: &mut Vec<Raw>) {
-    for s in &set.supports {
-        let mut zs = vec![s.landing[2], s.contact[2]];
-        for b in &set.braces {
-            if b.a == s.id {
-                zs.push(b.z_mm[0]);
-            }
-            if b.b == s.id {
-                zs.push(b.z_mm[1]);
-            }
-        }
-        zs.sort_by(f32::total_cmp);
-        let l_eff = zs.windows(2).map(|w| w[1] - w[0]).fold(0.0, f32::max);
+    for (s, l_eff) in set.supports.iter().zip(crate::braces::free_lengths(set)) {
         let lambda = l_eff / s.shaft_diameter_mm.max(1e-3);
         let level = above(lambda, th.slenderness);
         if level == Level::Green {
@@ -1039,6 +1044,22 @@ fn slender(set: &SupportSet, th: &RiskThresholds, out: &mut Vec<Raw>) {
         r.aux = l_eff;
         out.push(r);
     }
+}
+
+/// Lange Stützen: eine Zone (Gelb ab `support_length_mm[0]`, Rot über `[1]`) mit allen Stützen ab
+/// der Gelb-Grenze; Ort = längste Stütze. Abhilfe ist die Lage (Kippen), nicht dickere Schäfte.
+fn long_supports(set: &SupportSet, th: &RiskThresholds, out: &mut Vec<Raw>) {
+    let lim = th.support_length_mm;
+    let long: Vec<&crate::Support> = set.supports.iter().filter(|s| s.length_mm() >= lim[0]).collect();
+    let Some(top) = long.iter().max_by(|a, b| a.length_mm().total_cmp(&b.length_mm()).then(b.id.cmp(&a.id))) else { return };
+    let len = top.length_mm();
+    let level = if len > lim[1] { Level::Red } else { Level::Yellow };
+    let mut r = Raw::new(RiskKind::LongSupport, level, len, lim, top.contact, long.iter().map(|s| s.id).collect(), Fix::Tilt);
+    r.z = [
+        long.iter().map(|s| s.contact[2]).fold(f32::INFINITY, f32::min),
+        long.iter().map(|s| s.contact[2]).fold(f32::NEG_INFINITY, f32::max),
+    ];
+    out.push(r);
 }
 
 /// Halt-Quote unter der Schwelle: je zusammenhängendem Höhenbereich eine Zone.
@@ -1237,10 +1258,23 @@ mod tests {
         assert!(matches!(tl.fix, Fix::AddNear { .. }) && matches!(tl.ops[0], EditOp::Add { .. }));
     }
 
-    /// 4: Haken (Lage 0): 25 mm lange Stützen unter dem Arm → gelb, Alltagstext.
+    /// 4: Haken (Lage 0): die 25 mm langen Stützen unter dem Arm sind verstrebt (Konzept B4) →
+    /// keine Schlankheits-Zone. Ohne Streben und mit dem Preset-Schaft (Stand vor den Streben)
+    /// → gelb, Alltagstext, Vorschlag dickerer Schaft.
     #[test]
-    fn hook_long_supports_are_yellow() {
-        let (_, map) = run(&tm::island_hook(), [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+    fn hook_long_supports_are_braced() {
+        let m = tm::island_hook();
+        let (mut set, map) = run(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        assert!(!set.braces.is_empty());
+        assert!(!map.zones.iter().any(|z| z.kind == RiskKind::Slender), "{:#?}", map.zones);
+        assert!(!map.zones.iter().any(|z| z.kind == RiskKind::LongSupport), "25 mm < 40 mm");
+
+        set.braces.clear();
+        for s in &mut set.supports {
+            s.shaft_diameter_mm = 0.9;
+        }
+        let r = report(&m.oriented([0.0; 3]).0, &set, 0);
+        let map = risks_full(&m, &set, &r, &RiskThresholds::default());
         assert_eq!(map.level, Level::Yellow, "{:#?}", map.zones);
         let top = &map.top(3)[0];
         assert_eq!(top.kind, RiskKind::Slender);
@@ -1248,6 +1282,44 @@ mod tests {
         assert_eq!(top.value_text, "25 mm lang, Ø 0,9 mm");
         assert!(matches!(&top.ops[0], EditOp::SetSize { shaft_diameter_mm: Some(d), .. } if *d >= 1.0));
         assert_eq!(map.tag(), "Prüfen · unkalibriert");
+    }
+
+    /// Lange Stützen (Schwellen aus CLAUDE.md): < 40 mm keine Zone, 40–60 mm Gelb, > 60 mm Rot –
+    /// mit Streben genauso (die Länge ist das Risiko); Abhilfe Kippen, Text in Alltagssprache.
+    #[test]
+    fn long_supports_thresholds() {
+        let m = tm::cube();
+        let (mut set, _) = generate(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let th = RiskThresholds::default();
+        let b = m.oriented([0.0; 3]).0.bounds();
+        let zone = |set: &SupportSet| {
+            let mut raw = Vec::new();
+            long_supports(set, &th, &mut raw);
+            assert!(raw.len() <= 1);
+            raw.pop().map(|r| r.finish(&b, set, 1.5))
+        };
+        let len = |set: &mut SupportSet, i: usize, l: f32| set.supports[i].landing[2] = set.supports[i].contact[2] - l;
+        assert!(zone(&set).is_none());
+        len(&mut set, 0, 39.9);
+        assert!(zone(&set).is_none());
+        len(&mut set, 0, 40.0);
+        let z = zone(&set).unwrap();
+        assert_eq!((z.level, z.fix.clone()), (Level::Yellow, Fix::Tilt));
+        assert_eq!(z.text, "Stütze 40 mm lang – flacher kippen");
+        assert_eq!(z.value_text, "1 Stütze über 40 mm");
+        len(&mut set, 0, 60.0);
+        assert_eq!(zone(&set).unwrap().level, Level::Yellow);
+        len(&mut set, 1, 97.0);
+        let z = zone(&set).unwrap();
+        assert_eq!(z.level, Level::Red);
+        assert_eq!(z.text, "Stützen bis 97 mm lang – flacher kippen");
+        assert_eq!(z.value_text, "2 Stützen über 40 mm");
+        assert_eq!(z.supports, vec![set.supports[0].id, set.supports[1].id]);
+        assert_eq!(z.at_mm, set.supports[1].contact);
+        // mit Querstrebe gleiche Stufe
+        let (a, c) = (set.supports[0].id, set.supports[1].id);
+        set.braces.push(crate::Brace { a, b: c, z_mm: [-1.0, 7.0], diameter_mm: 0.63 });
+        assert_eq!(zone(&set).unwrap().level, Level::Red);
     }
 
     /// T11: Becher, Öffnung zur Folie (cup.stl-artig) → Rot „Saugnapf“ (≈ 314 mm² ≥ 50) als erste

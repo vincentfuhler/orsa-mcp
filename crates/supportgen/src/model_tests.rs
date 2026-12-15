@@ -1,5 +1,5 @@
-//! Tests Datenmodell v2: JSON-Roundtrip, v1-Kompatibilität, Geometrie identisch zu v1,
-//! `FaceRanges`, Sperren/Neu-Generieren, Herkunft.
+//! Tests Datenmodell v2: JSON-Roundtrip, v1-Kompatibilität, Geometrie identisch zu v1 (Stützen;
+//! Raft, solange alle Füße eine Gruppe bilden), `FaceRanges`, Sperren/Neu-Generieren, Herkunft.
 
 use crate::*;
 use meshkit::primitives;
@@ -9,6 +9,13 @@ use testmodels as tm;
 /// `print_meshes` aus v1 (nur Stützen + Raft, Druck-Rahmen), wörtlich übernommen: liest alle
 /// Maße aus `params` (v1 kannte weder `raft` noch Fuß-Ø je Stütze).
 fn legacy_print_meshes(set: &SupportSet) -> Mesh {
+    let (mut m, raft) = legacy_parts(set);
+    m.append(&raft);
+    m
+}
+
+/// v1-Netz getrennt in Stützen und Raft (eine Hülle um alle Füße).
+fn legacy_parts(set: &SupportSet) -> (Mesh, Mesh) {
     let p = &set.params;
     let off = p.raft_thickness_mm + p.lift_mm;
     let mut out = Mesh::default();
@@ -55,11 +62,12 @@ fn legacy_print_meshes(set: &SupportSet) -> Mesh {
             }
         }
     }
+    let mut raft = Mesh::default();
     if raft_pts.len() >= 3 {
         let hull = convex_hull(raft_pts);
-        out.append(&primitives::extrude(&hull, 0.0, raft_top));
+        raft.append(&primitives::extrude(&hull, 0.0, raft_top));
     }
-    out
+    (out, raft)
 }
 
 fn assert_same(a: &Mesh, b: &Mesh) {
@@ -111,6 +119,20 @@ fn newer_version_rejected_and_aliases() {
     assert_eq!(serde_json::to_string(&Source::Assistant).unwrap(), "\"assistant\"");
 }
 
+/// Teilnetz der Dreiecke `faces` (Ecken neu nummeriert; `print_meshes` legt die Ecken einer
+/// Stütze zusammenhängend ab).
+fn sub_mesh(m: &Mesh, faces: std::ops::Range<u32>) -> Mesh {
+    let f = &m.faces[faces.start as usize..faces.end as usize];
+    let lo = *f.iter().flatten().min().unwrap();
+    let hi = *f.iter().flatten().max().unwrap();
+    Mesh::new(m.vertices[lo as usize..=hi as usize].to_vec(), f.iter().map(|t| t.map(|i| i - lo)).collect())
+}
+
+/// Geometrie v2 (`GEOMETRY_VERSION` 2) gegenüber v1: jede Stütze ist gleich, solange weder
+/// Fuß-Regel (≥ 2,2 · Schaft; bei Schaft 0,9 → 1,98 < 2,0 mm greift sie nicht) noch der Schaft
+/// nach Länge greifen; sonst ist ihr Fuß 2,2 · Schaft. Neu sind Querstreben (zwischen Stützen und
+/// Raft) und der Raft je Gruppe – bilden alle Füße eine Gruppe und gibt es keine Streben (kurze
+/// Stützen, dichtes Feld), ist das ganze Netz wie in v1.
 #[test]
 fn generated_mesh_identical_to_v1() {
     for (name, m, rot) in [
@@ -122,10 +144,39 @@ fn generated_mesh_identical_to_v1() {
     ] {
         let (set, _) = generate(&m, rot, &SupportParams::default(), &Cosmetic::default());
         assert!(!set.supports.is_empty(), "{name}");
-        assert_same(&print_meshes(&set).0, &legacy_print_meshes(&set));
+        let p = &set.params;
+        let (mesh, fr) = print_meshes(&set);
+        let mut same = 0;
+        for (s, r) in set.supports.iter().zip(&fr.supports) {
+            if s.shaft_diameter_mm == p.shaft_diameter_mm {
+                let mut one = SupportSet::new(set.rotation_deg, p.clone());
+                one.raft = set.raft;
+                one.supports.push(s.clone());
+                assert_same(&sub_mesh(&mesh, r.faces.clone()), &legacy_parts(&one).0);
+                same += 1;
+            } else {
+                assert!(s.shaft_diameter_mm > p.shaft_diameter_mm && foot_diameter(s) >= 2.2 * s.shaft_diameter_mm - 1e-5);
+            }
+        }
+        assert!(same * 4 >= set.supports.len() * 3, "{name}: {same} von {}", set.supports.len());
+        if set.braces.is_empty() && raft_outlines(&set).len() == 1 {
+            assert_same(&mesh, &legacy_print_meshes(&set));
+        } else {
+            // Raft je Gruppe: nie größer als die eine v1-Hülle
+            let mut pts = Vec::new();
+            for s in set.supports.iter().filter(|s| !s.on_model) {
+                let rr = foot_diameter(s) * 0.5 + set.raft.margin_mm;
+                pts.extend((0..12).map(|k| {
+                    let a = k as f32 / 12.0 * std::f32::consts::TAU;
+                    Vector2::new(s.contact[0] + rr * a.cos(), s.contact[1] + rr * a.sin())
+                }));
+            }
+            let one = polygon_area(&convex_hull(pts));
+            assert!(raft_area_mm2(&set) <= one + 1e-2, "{name}: {} vs. {one} mm², {} Hüllen", raft_area_mm2(&set), raft_outlines(&set).len());
+        }
         // auch nach JSON-Roundtrip
         let back: SupportSet = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
-        assert_same(&print_meshes(&back).0, &legacy_print_meshes(&set));
+        assert_same(&print_meshes(&back).0, &mesh);
     }
 }
 

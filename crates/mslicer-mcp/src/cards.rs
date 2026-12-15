@@ -275,7 +275,10 @@ mod tests {
     fn supports_card_shows_tag_and_top3() {
         let mut s = Session::default();
         let m = testmodels::island_hook();
-        let (set, rep) = supportgen::generate(&m, [0.0; 3], &Default::default(), &Default::default());
+        // 20 mm Hub: Stützen unter dem Arm 40 mm lang → „lange Stützen“ gelb (verstrebt, also
+        // keine Schlankheits-Zone mehr)
+        let p = supportgen::SupportParams { lift_mm: 20.0, ..Default::default() };
+        let (set, rep) = supportgen::generate(&m, [0.0; 3], &p, &Default::default());
         let risks = supportgen::risks_full(&m, &set, &rep, &Default::default());
         s.mesh = Some(m);
         (s.supports, s.support_report, s.risks) = (Some(set), Some(rep), Some(risks.clone()));
@@ -286,7 +289,7 @@ mod tests {
         let rows = b["rows"].as_array().unwrap();
         assert!(!rows.is_empty() && rows.len() <= 4);
         assert_eq!(rows[0][0], risks.zones[0].text.as_str());
-        assert!(rows[0][0].as_str().unwrap().contains("lange, dünne Stützen"), "{rows:?}");
+        assert!(rows[0][0].as_str().unwrap().ends_with("mm lang – flacher kippen"), "{rows:?}");
         assert_eq!(rows[0][2], "warn");
         assert!(c["blocks"].as_array().unwrap().iter().all(|b| b["tag"] != "bestanden"));
         assert!(c["blocks"][0]["rows"].as_array().unwrap().len() <= 6);
@@ -388,7 +391,7 @@ mod tests {
         let mut rep = rep;
         rep.max_support_length_mm = 97.0;
         rep.warnings = vec![
-            "Längste Stütze 97 mm – Knick-/Schwinggefahr, Querstreben fehlen in v0".into(),
+            "Längste Stütze 97 mm – kritisch (über 60 mm), flacher kippen".into(),
             "Halt-Quote 0.10 % bei z = 3.0 mm unter Mindestwert 1 % – Teil kann abreißen (support_risks)".into(),
             "Raft ragt über die Plattform (check_bounds)".into(),
         ];
@@ -416,7 +419,7 @@ mod tests {
     #[test]
     fn plain_warnings() {
         assert_eq!(plain_warning("2 Insel(n) weiterhin ohne Halt – edit_supports nötig"), None);
-        assert_eq!(plain_warning("Längste Stütze 97 mm – Knick-/Schwinggefahr, Querstreben fehlen in v0"), None);
+        assert_eq!(plain_warning("Längste Stütze 97 mm – kritisch (über 60 mm), flacher kippen"), None);
         assert_eq!(plain_warning("Etwas (foo_bar) passt nicht"), Some("Etwas passt nicht".into()));
         assert_eq!(plain_warning("Hinweis (siehe oben)"), Some("Hinweis (siehe oben)".into()));
     }

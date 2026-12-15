@@ -611,7 +611,8 @@ oder ausdrücklich im Text); hat er schon in ORSA geklickt, gleicht es nur die S
 
     #[tool(description = "Deterministische Punktstützen + Raft für die aktuelle (oder angegebene) Rotation erzeugen \
 und per Raster verifizieren. `preset` fine/normal/heavy wie im ORSA-Menüband (gleiches Preset → gleiche Stützen), \
-`params` nur für abweichende Einzelwerte. Report listet Stützen (IDs, Kontakt im Analyse-Rahmen) und ungestützte Inseln.")]
+`params` nur für abweichende Einzelwerte. Lange Stützen bekommen automatisch Querstreben bzw. einen dickeren Schaft, \
+Fuß und Raft (je Gruppe) folgen. Report listet Stützen (IDs, Kontakt im Analyse-Rahmen), Streben und ungestützte Inseln.")]
     async fn generate_supports(&self, Parameters(a): Parameters<GenerateArgs>) -> Result<CallToolResult, McpError> {
         // vorher abgleichen: im Menüband gesperrte Stützen bleiben erhalten
         json_noted(
@@ -628,6 +629,7 @@ und per Raster verifizieren. `preset` fine/normal/heavy wie im ORSA-Menüband (g
     #[tool(description = "Stützen gezielt ändern: add {x,y,z?}, remove {id}, remove_in_radius {x,y,z?,radius_mm}, \
 move {id,x,y,z?}, set_size {ids,tip_diameter_mm?,shaft_diameter_mm?}, support_islands, set_locked {ids,locked} \
 (gesperrte bleiben bei generate_supports erhalten). Koordinaten im Analyse-Rahmen. \
+Schaft nie zum Ausgleich von Länge verdicken – Schaft nach Länge und Querstreben regelt die Engine (nach jeder Änderung neu). \
 Danach automatische Verifikation.")]
     async fn edit_supports(&self, Parameters(a): Parameters<EditArgs>) -> Result<CallToolResult, McpError> {
         let n_ops = a.ops.len();

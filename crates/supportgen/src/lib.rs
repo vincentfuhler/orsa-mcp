@@ -11,11 +11,13 @@
 //! 4. Mindestanzahl je Insel (1/2/3 nach Fläche 1 mm über ihrem Beginn).
 //! 5. Verifikation: Modell + Stützen + Raft rastern, Inseln suchen (Plattform = Halt).
 //!    Jede Restinsel bekommt eine Stütze an ihrem Ankerpixel. Bis zu `island_passes` Runden.
+//! 6. Querstreben zwischen langen Nachbarn, Schaft nach Schlankheit, Fuß nach Schaft
+//!    ([`braces::finalize`], auch nach jedem `apply_edits`).
 //!
 //! Prüfung: [`risk::risks_full`] liefert die Risikokarte (Konzept C) – Stützen und Analyse.
 //!
 //! Eigene Herleitung (Raster-/Strahl-Ansatz); kein Code aus PrusaSlicer/UVtools (AGPL).
-//! Siehe ARCHITECTURE.md §Algorithmen für Literatur und Roadmap (Baumstützen, Querstreben).
+//! Siehe ARCHITECTURE.md §Algorithmen für Literatur und Roadmap (Baumstützen).
 //!
 //! Aufteilung (Konzept Stützen v2, A1):
 //! - [`model`]: Datenmodell (`SupportSet`, `Support`, `Brace`, `Raft`, `Source`) – stabil, serde.
@@ -23,15 +25,21 @@
 //! - dieses Modul: Erzeugung (`generate`, `regenerate`), Bearbeiten (`apply_edits`),
 //!   Verifikation/Report. Erzeugungslogik ändert nur dieses Modul.
 
+pub mod braces;
 pub mod geometry;
 pub mod model;
 mod placement;
 pub mod preset;
 pub mod risk;
 #[cfg(test)]
+mod brace_tests;
+#[cfg(test)]
 mod model_tests;
 
-pub use geometry::{FaceRanges, GEOMETRY_VERSION, SupportFaces, convex_hull, print_meshes, print_scene};
+pub use geometry::{
+    FaceRanges, GEOMETRY_VERSION, SupportFaces, convex_hull, foot_diameter, polygon_area, print_meshes, print_scene, raft_area_mm2,
+    raft_outlines,
+};
 pub use model::{Actor, Brace, LOCK_RADIUS_MM, Raft, SUPPORT_SET_VERSION, Source, Support, SupportDiff, SupportSet};
 pub use preset::Preset;
 pub use risk::{Fix, Level, RiskKind, RiskMap, RiskThresholds, RiskZone, analysis_fits, risk_analysis, risks_full, risks_with_analysis};
@@ -46,7 +54,9 @@ use serde::{Deserialize, Serialize};
 pub struct SupportParams {
     /// Ø der Kontaktspitze am Modell (Narbengröße). Typisch 0.25–0.5.
     pub tip_diameter_mm: f32,
+    /// Schaft-Ø kurzer Stützen; lange werden nach `slenderness_max` dicker.
     pub shaft_diameter_mm: f32,
+    /// Fuß-Ø auf dem Raft; gedruckt wird mindestens max(2,0; 2,2 · Schaft-Ø).
     pub base_diameter_mm: f32,
     pub tip_length_mm: f32,
     /// Wie tief die Spitze ins Modell ragt (sichere Verbindung).
@@ -75,6 +85,12 @@ pub struct SupportParams {
     /// Keine Stützen in geschlossenen Hohlräumen (wären nicht entfernbar).
     pub skip_closed_cavities: bool,
     pub island_passes: u32,
+    /// Größte Schlankheit λ = freie Länge ÷ Schaft-Ø. Längere freie Stücke bekommen einen
+    /// dickeren Schaft (`Ø = L_eff / λ_max`). Startwert 25 = Grün-Grenze der Risikokarte.
+    pub slenderness_max: f32,
+    /// Stützen länger als dies werden mit Nachbarn (2–8 mm) querverstrebt: Spannbaum je Gruppe,
+    /// Zickzack mit einer Diagonale je 8-mm-Feld (Schema: `braces`).
+    pub brace_min_length_mm: f32,
     /// Raster der Verifikation (Standard: min(0.1, Spitze/3)).
     pub verify_voxel_mm: Option<f32>,
     pub segments: u32,
@@ -100,6 +116,12 @@ impl Default for SupportParams {
             avoid_cosmetic: true,
             skip_closed_cavities: true,
             island_passes: 4,
+            // Startwerte (Konzept B4/B5), unkalibriert. λ_max = 25 statt der B5-Werte 35/30/25:
+            // die Risikokarte färbt Schlankheit > 25 gelb (C1) – die Engine soll keine eigenen
+            // gelben Zonen erzeugen. 8 mm Strebenabstand ÷ 0,9 mm Schaft = 8,9 (Fein: 13) bleibt
+            // weit darunter; ohne Streben trägt ein 0,9-mm-Schaft 22,5 mm frei.
+            slenderness_max: 25.0,
+            brace_min_length_mm: 15.0,
             verify_voxel_mm: None,
             segments: 10,
         }
@@ -122,6 +144,9 @@ pub enum EditOp {
     /// Alle Stützen, deren Kontakt im Radius liegt (z optional).
     RemoveInRadius { x: f32, y: f32, z: Option<f32>, radius_mm: f32 },
     Move { id: u32, x: f32, y: f32, z: Option<f32> },
+    /// Spitze/Schaft setzen. Der Schaft wird nie dünner als die Schlankheitsregel
+    /// (`slenderness_max`); der Fuß folgt automatisch. Lange Stützen regelt die Engine
+    /// (Schaft, Querstreben) – nicht zum Ausgleich von Länge verdicken.
     SetSize { ids: Vec<u32>, tip_diameter_mm: Option<f32>, shaft_diameter_mm: Option<f32> },
     /// Verbleibende Inseln automatisch nachstützen.
     SupportIslands,
@@ -144,6 +169,12 @@ pub struct SupportReport {
     pub total_height_mm: f32,
     pub raft_size_mm: Option<[f32; 2]>,
     pub max_support_length_mm: f32,
+    /// Anzahl Querstreben.
+    #[serde(default)]
+    pub brace_count: usize,
+    /// Raft-Fläche (mm², Summe der Gruppen-Hüllen).
+    #[serde(default)]
+    pub raft_area_mm2: f32,
     pub verify_voxel_mm: f32,
     /// Kleinste Halt-Quote q(z) in % (Lastnachweis, Raft-Stützen ÷ Abzugsfläche) und ihre Höhe.
     #[serde(default)]
@@ -159,7 +190,7 @@ struct Ctx<'a> {
     m: &'a Mesh,
     idx: VerticalIndex<'a>,
     cos: Vec<bool>,
-    /// Grobes Schichtraster des Modells (Hohlräume, Abzugsfläche, Inseln).
+    /// Grobes Schichtraster des Modells (Hohlräume, Abzugsfläche, Inseln, Streben-Kollision).
     grid: Grid,
     cavities: Option<Vec<Vec<u8>>>,
 }
@@ -212,14 +243,14 @@ pub fn generate(model: &Mesh, rot_deg: [f32; 3], p: &SupportParams, cosmetic: &C
     generate_into(model, set, cosmetic)
 }
 
-/// Neu generieren mit neuen Parametern, gleiche Lage wie `prev`: gesperrte Stützen (und
-/// Querstreben zwischen ihnen) bleiben mit ihrer ID erhalten, im Umkreis
+/// Neu generieren mit neuen Parametern, gleiche Lage wie `prev`: gesperrte Stützen bleiben mit
+/// ihrer ID erhalten (Schaft/Fuß wachsen ggf. nach Länge), im Umkreis
 /// [`LOCK_RADIUS_MM`] um ihre Kontakte entstehen keine Rasterstützen. Neue IDs setzen
 /// `prev.next_id` fort, `rev` = `prev.rev + 1`.
 pub fn regenerate(model: &Mesh, prev: &SupportSet, p: &SupportParams, cosmetic: &Cosmetic) -> (SupportSet, SupportReport) {
     let mut set = SupportSet::new(prev.rotation_deg, p.clone());
     set.supports = prev.locked().cloned().collect();
-    set.braces = prev.braces.iter().filter(|b| set.get(b.a).is_some() && set.get(b.b).is_some()).cloned().collect();
+    // Querstreben entstehen am Ende neu (`braces::finalize`), auch zwischen gesperrten Stützen.
     set.next_id = prev.next_id.max(set.supports.iter().map(|s| s.id + 1).max().unwrap_or(1));
     set.rev = prev.rev + 1;
     generate_into(model, set, cosmetic)
@@ -301,6 +332,7 @@ fn fix_islands(set: &mut SupportSet, ctx: &Ctx, passes: u32, mut skipped: usize)
             break;
         }
     }
+    braces::finalize(set, &ctx.grid);
     report(ctx.m, set, skipped)
 }
 
@@ -337,6 +369,7 @@ pub fn report(m: &Mesh, set: &SupportSet, skipped: usize) -> SupportReport {
         }] += 1;
     }
     let (sup, _) = print_meshes(set);
+    let raft_area = raft_area_mm2(set);
     let raft = set.supports.iter().any(|s| !s.on_model).then(|| {
         let b = sup.bounds();
         [b.size()[0], b.size()[1]]
@@ -352,8 +385,11 @@ pub fn report(m: &Mesh, set: &SupportSet, skipped: usize) -> SupportReport {
     if cos > 0 {
         w.push(format!("{cos} Kontakt(e) auf Sichtflächen"));
     }
-    if max_len > 40.0 {
-        w.push(format!("Längste Stütze {max_len:.0} mm – Knick-/Schwinggefahr, Querstreben fehlen in v0"));
+    // Schwellen wie `RiskThresholds::support_length_mm` (aus CLAUDE.md, unkalibriert)
+    if max_len > 60.0 {
+        w.push(format!("Längste Stütze {max_len:.0} mm – kritisch (über 60 mm), flacher kippen"));
+    } else if max_len >= 40.0 {
+        w.push(format!("Längste Stütze {max_len:.0} mm – flacher kippen prüfen"));
     }
     let on_model = set.supports.iter().filter(|s| s.on_model).count();
     if on_model > 0 {
@@ -371,6 +407,8 @@ pub fn report(m: &Mesh, set: &SupportSet, skipped: usize) -> SupportReport {
         total_height_mm: total_h,
         raft_size_mm: raft,
         max_support_length_mm: max_len,
+        brace_count: set.braces.len(),
+        raft_area_mm2: raft_area,
         verify_voxel_mm: v,
         min_hold_pct: None,
         min_hold_z_mm: None,
@@ -467,6 +505,7 @@ pub fn apply_edits(
         }
     }
     set.rev += 1;
+    braces::finalize(set, &ctx.grid);
     let mut r = report(&m, set, 0);
     placement::add_hold_to_report(&mut r, set, &analyze::peel_areas(&ctx.grid, false), ctx.grid.layer);
     Ok(r)
@@ -535,3 +574,4 @@ mod tests {
         assert!(r.unsupported_islands.is_empty() && r.count >= 1);
     }
 }
+

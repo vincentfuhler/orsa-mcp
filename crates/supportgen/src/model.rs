@@ -134,8 +134,8 @@ impl Support {
     }
 }
 
-/// Querstrebe zwischen den Schäften zweier Stützen (Platzhalter: Datentyp und Geometrie,
-/// noch keine automatische Erzeugung).
+/// Querstrebe zwischen den Schäften zweier Stützen. Erzeugt die Engine nach jeder Erzeugung bzw.
+/// Änderung neu (`braces::finalize`), nicht einzeln editierbar.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct Brace {
     /// Stützen-IDs der beiden Enden.
@@ -146,7 +146,8 @@ pub struct Brace {
     pub diameter_mm: f32,
 }
 
-/// Raft (Grundplatte) – Umriss = konvexe Hülle der Raft-Füße plus Rand.
+/// Raft (Grundplatte) – Umriss je Fuß-Gruppe eine konvexe Hülle der Pads (Fuß plus Rand),
+/// einzelne Füße ein rundes Pad (`geometry::raft_outlines`).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct Raft {
     pub thickness_mm: f32,
