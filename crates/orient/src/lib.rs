@@ -110,6 +110,15 @@ pub struct Metrics {
     pub resin_trap_mm3: f32,
     pub closed_cavity_mm3: f32,
     pub fits_plate: bool,
+    /// Größter einzelner Saugnapf (mm²), größte Harzfalle und größter geschlossener Hohlraum
+    /// (mm³) – danach richtet sich die Stufe wie in der Risikokarte (`RiskThresholds`). Fehlt
+    /// in älteren Ergebnissen (0).
+    #[serde(default)]
+    pub max_suction_mm2: f32,
+    #[serde(default)]
+    pub max_resin_trap_mm3: f32,
+    #[serde(default)]
+    pub max_closed_cavity_mm3: f32,
 }
 
 /// Rotation, die `down` (Modellkoordinaten) auf -Z abbildet.
@@ -290,6 +299,9 @@ pub fn suggest(model: &Mesh, n: usize, c: &Constraints) -> Vec<Scored> {
                 resin_trap_mm3: trap,
                 closed_cavity_mm3: cav,
                 fits_plate: e.fits,
+                max_suction_mm2: a.suction_cups.iter().map(|s| s.max_area_mm2).fold(0.0, f32::max),
+                max_resin_trap_mm3: a.resin_traps.iter().map(|s| s.volume_mm3).fold(0.0, f32::max),
+                max_closed_cavity_mm3: a.closed_cavities.iter().map(|s| s.volume_mm3).fold(0.0, f32::max),
             };
             Scored {
                 rank: 0,

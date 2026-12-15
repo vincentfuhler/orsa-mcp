@@ -522,7 +522,7 @@ selbst; dann nicht erneut aufrufen.")]
     #[tool(description = "Rückfrage mit festen Antworten als Knöpfe in ORSA stellen (statt Text wie „wähle unter …“). \
 Für Harz: Optionen mit select_resin (id aus mslicer_resins) plus \"Wie in ORSA eingestellt\". Richtungen in \
 Alltagsbegriffen (oben, unten, vorne, …). Kehrt sofort zurück: danach den Zug OHNE weiteren Text beenden – die Antwort \
-kommt als nächste Chat-Nachricht.")]
+kommt als nächste Chat-Nachricht. Im Text nicht auf die Position der Frage verweisen (kein „oben“/„unten“).")]
     async fn ask_choice(&self, Parameters(a): Parameters<AskChoiceArgs>) -> Result<CallToolResult, McpError> {
         let cmd = match choice_tip(a) {
             Ok(c) => c,

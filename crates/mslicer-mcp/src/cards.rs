@@ -98,12 +98,34 @@ pub fn model(s: &Session) -> Option<Value> {
     Some(card("model", "Netz", blocks))
 }
 
-/// Reiter Ausrichten: aktuelle Lage (Analyse) und Lagevorschläge.
+/// Mulden-Zeile der Lagekarte: Wert der größten Mulde (bei mehreren mit Anzahl, „2 · bis
+/// 2.510 mm³“) in der Farbe ihrer Stufe – dieselbe Stufe wie die Zone der Halt-Karte
+/// (`RiskThresholds`, eine Zone je Mulde, die größte bestimmt die Farbe).
+fn pocket_row(label: &str, values: &[f32], unit: &str, level: impl Fn(f32) -> Level) -> Value {
+    let max = values.iter().copied().fold(0.0, f32::max);
+    let text = match values.len() {
+        0 => "keine".to_owned(),
+        1 => format!("{} {unit}", de(max, 0)),
+        k => format!("{} · bis {} {unit}", n(k), de(max, 0)),
+    };
+    row_level(label, text, if values.is_empty() { Level::Green } else { level(max) })
+}
+
+/// Schwellen der Risikokarte der Sitzung (sonst die Standardwerte – dieselben wie dort).
+fn thresholds(s: &Session) -> RiskThresholds {
+    s.risks.as_ref().map(|m| m.thresholds.clone()).unwrap_or_default()
+}
+
+/// Reiter Ausrichten: aktuelle Lage (Analyse) und Lagevorschläge. Saugnapf, Harzfalle,
+/// Hohlraum und Abzugsfläche mit Wert und in der Stufe der Halt-Karte.
 pub fn orient(s: &Session) -> Option<Value> {
+    let th = thresholds(s);
     let mut blocks = Vec::new();
     let mut active = None;
     if let Some(a) = &s.analysis {
         active = Some(a.rotation_deg);
+        let area = |p: &[analyze::Pocket]| p.iter().map(|p| p.max_area_mm2).collect::<Vec<_>>();
+        let volume = |p: &[analyze::Pocket]| p.iter().map(|p| p.volume_mm3).collect::<Vec<_>>();
         let mut b = block(
             format!("Lage A · {}", rot(a.rotation_deg)),
             if s.preview { "Vorschau" } else { "aktiv" },
@@ -111,25 +133,13 @@ pub fn orient(s: &Session) -> Option<Value> {
                 row("Höhe", format!("{} mm", de(a.size_mm[2], 1))),
                 row("Stützfläche", format!("{} mm²", de(a.overhang.area_mm2, 0))),
                 row_tone("Inseln", n(a.islands.count), a.islands.count > 0),
-                row_tone(
-                    "Saugnäpfe",
-                    if a.suction_cups.is_empty() { "keine".into() } else { n(a.suction_cups.len()) },
-                    !a.suction_cups.is_empty(),
-                ),
-                row_tone(
-                    "Harzfallen",
-                    if a.resin_traps.is_empty() { "keine".into() } else { n(a.resin_traps.len()) },
-                    !a.resin_traps.is_empty(),
-                ),
-                row_tone(
-                    "Geschlossene Hohlräume",
-                    if a.closed_cavities.is_empty() { "keine".into() } else { n(a.closed_cavities.len()) },
-                    !a.closed_cavities.is_empty(),
-                ),
+                pocket_row("Saugnäpfe", &area(&a.suction_cups), "mm²", |x| th.suction_level(x)),
+                pocket_row("Harzfallen", &volume(&a.resin_traps), "mm³", |x| th.resin_trap_level(x)),
+                pocket_row("Geschlossene Hohlräume", &volume(&a.closed_cavities), "mm³", |x| th.closed_void_level(x)),
                 row_level(
                     "Max. Abzugsfläche",
                     format!("{} mm²", de(a.cross_section.max_peel_area_mm2, 0)),
-                    RiskThresholds::default().peel_level(a.cross_section.max_peel_area_mm2),
+                    th.peel_level(a.cross_section.max_peel_area_mm2),
                 ),
             ],
         );
@@ -142,17 +152,25 @@ pub fn orient(s: &Session) -> Option<Value> {
             continue; // steht bereits als aktuelle Lage oben
         }
         let m = &o.metrics;
-        blocks.push(block(
-            format!("Lage {} · {}", letter(blocks.len()), rot(o.rotation_deg)),
-            &format!("Rang {}", o.rank),
-            vec![
-                row("Höhe", format!("{} mm", de(m.height_mm, 0))),
-                row("Stützfläche", format!("{} mm²", de(m.overhang_mm2, 0))),
-                row("Inseln", n(m.islands)),
-                row("Saugnäpfe", if m.suction_mm2 > 0.0 { format!("{} mm²", de(m.suction_mm2, 0)) } else { "keine".into() }),
-                row("Max. Abzugsfläche", format!("{} mm²", de(m.max_peel_area_mm2, 0))),
-            ],
-        ));
+        // größte Mulde je Art (ältere Ergebnisse ohne Maximum: die Summe)
+        let top = |max: f32, sum: f32| {
+            let v = if max > 0.0 { max } else { sum };
+            if v > 0.0 { vec![v] } else { Vec::new() }
+        };
+        let mut rows = vec![
+            row("Höhe", format!("{} mm", de(m.height_mm, 0))),
+            row("Stützfläche", format!("{} mm²", de(m.overhang_mm2, 0))),
+            row("Inseln", n(m.islands)),
+            pocket_row("Saugnäpfe", &top(m.max_suction_mm2, m.suction_mm2), "mm²", |x| th.suction_level(x)),
+            pocket_row("Harzfallen", &top(m.max_resin_trap_mm3, m.resin_trap_mm3), "mm³", |x| th.resin_trap_level(x)),
+        ];
+        // Hohlräume hängen nicht von der Lage ab: nur nennen, wenn es welche gibt
+        let cavity = top(m.max_closed_cavity_mm3, m.closed_cavity_mm3);
+        if !cavity.is_empty() {
+            rows.push(pocket_row("Geschlossene Hohlräume", &cavity, "mm³", |x| th.closed_void_level(x)));
+        }
+        rows.push(row_level("Max. Abzugsfläche", format!("{} mm²", de(m.max_peel_area_mm2, 0)), th.peel_level(m.max_peel_area_mm2)));
+        blocks.push(block(format!("Lage {} · {}", letter(blocks.len()), rot(o.rotation_deg)), &format!("Rang {}", o.rank), rows));
     }
     (!blocks.is_empty()).then(|| card("orient", "Lagevorschläge", blocks))
 }
@@ -422,6 +440,56 @@ mod tests {
         assert_eq!(plain_warning("Längste Stütze 97 mm – kritisch (über 60 mm), flacher kippen"), None);
         assert_eq!(plain_warning("Etwas (foo_bar) passt nicht"), Some("Etwas passt nicht".into()));
         assert_eq!(plain_warning("Hinweis (siehe oben)"), Some("Hinweis (siehe oben)".into()));
+    }
+
+    /// P9e: Lagekarte mit Becher gekippt wie im Befund (Harzfalle 2.510 mm³): „Harzfallen“ mit
+    /// Volumen und in derselben Stufe wie die Zone der Halt-Karte (Rot); Saugnapf mit Fläche,
+    /// Hohlraum mit Volumen, Abzugsfläche – Stufen aus `RiskThresholds`, auch in den Vorschlägen.
+    #[test]
+    fn orient_card_uses_risk_levels_and_values() {
+        let m = testmodels::cup();
+        let rot = [180.0, -45.0, 180.0];
+        let (set, rep) = supportgen::generate(&m, rot, &Default::default(), &Default::default());
+        let map = supportgen::risks_full(&m, &set, &rep, &Default::default());
+        let zone = map.zones.iter().find(|z| z.kind == RiskKind::ResinTrap).expect("Harzfalle");
+        assert_eq!(zone.level, Level::Red);
+        let mut s = Session::default();
+        s.analysis = Some(supportgen::risk_analysis(&m, &set));
+        s.risks = Some(map.clone());
+        // Kennzahlen wie in älteren Ergebnissen (ohne Maximum je Mulde) bleiben lesbar
+        let mut metrics: orient::Metrics = serde_json::from_value(json!({
+            "height_mm": 31.1, "overhang_mm2": 100.0, "cosmetic_overhang_mm2": 0.0, "flat_down_mm2": 0.0,
+            "islands": 0, "max_peel_area_mm2": 1600.0, "suction_mm2": 30.0, "resin_trap_mm3": 0.0,
+            "closed_cavity_mm3": 60.0, "fits_plate": true
+        }))
+        .expect("älteres Ergebnis ohne Maximum lesbar");
+        assert_eq!(metrics.max_closed_cavity_mm3, 0.0);
+        metrics.max_suction_mm2 = 20.0;
+        let sugg = orient::Scored {
+            rank: 2,
+            rotation_deg: [0.0, 45.0, 0.0],
+            down_dir: [0.0, 0.0, -1.0],
+            score: 1.0,
+            terms: Default::default(),
+            metrics,
+            rationale: String::new(),
+        };
+        s.suggestions = Some(vec![sugg]);
+        let c = orient(&s).unwrap();
+        let rows = |b: usize| c["blocks"][b]["rows"].as_array().unwrap().clone();
+        let find = |b: usize, label: &str| rows(b).into_iter().find(|r| r[0] == label).unwrap_or_else(|| panic!("{label} fehlt: {c}"));
+        let trap = find(0, "Harzfallen");
+        assert_eq!(trap[1], zone.value_text.as_str(), "Volumen wie in der Halt-Karte");
+        assert_eq!(trap[2], zone.level.tone(), "Stufe wie in der Halt-Karte");
+        assert_eq!(find(0, "Saugnäpfe")[1], "keine");
+        assert_eq!(find(0, "Geschlossene Hohlräume")[1], "keine");
+        // Vorschlag: größter Saugnapf (20 mm², Gelb), Hohlraum 60 mm³ (Rot), Abzug 1.600 mm² (Gelb)
+        assert_eq!(find(1, "Saugnäpfe"), json!(["Saugnäpfe", "20 mm²", "warn"]));
+        assert_eq!(find(1, "Harzfallen"), json!(["Harzfallen", "keine", "ok"]));
+        assert_eq!(find(1, "Geschlossene Hohlräume"), json!(["Geschlossene Hohlräume", "60 mm³", "bad"]));
+        assert_eq!(find(1, "Max. Abzugsfläche"), json!(["Max. Abzugsfläche", "1.600 mm²", "warn"]));
+        // mehrere Mulden: Anzahl und größte
+        assert_eq!(pocket_row("Saugnäpfe", &[12.0, 60.0], "mm²", |x| RiskThresholds::default().suction_level(x)), json!(["Saugnäpfe", "2 · bis 60 mm²", "bad"]));
     }
 
     #[test]

@@ -202,6 +202,17 @@ impl RiskThresholds {
     pub fn suction_level(&self, mm2: f32) -> Level {
         at_least(mm2, self.suction_cup_mm2)
     }
+
+    /// Stufe einer Harzfalle nach ihrem Volumen (mm³): Gelb ab `resin_trap_mm3[0]`, Rot ab `[1]`.
+    pub fn resin_trap_level(&self, mm3: f32) -> Level {
+        at_least(mm3, self.resin_trap_mm3)
+    }
+
+    /// Stufe eines geschlossenen Hohlraums nach seinem Volumen (mm³): Rot ab `closed_void_mm3`
+    /// (Ablauflöcher; kein Gelb), darunter kein Risiko.
+    pub fn closed_void_level(&self, mm3: f32) -> Level {
+        at_least(mm3, [self.closed_void_mm3, self.closed_void_mm3])
+    }
 }
 
 /// Eine Risikozone (nur Gelb/Rot; Grün wird nicht aufgeführt).
@@ -226,6 +237,12 @@ pub struct RiskZone {
     /// Landung) bzw. Bereich am Modell. Fehlt in älteren Karten.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_mm: Option<[[f32; 3]; 2]>,
+    /// Blickrichtung für „Zeigen“ (Analyse-Rahmen, Einheitsvektor von der Zone zur Kamera):
+    /// bei Mulden (Saugnapf, Harzfalle, Hohlraum) in die Öffnung hinein, bei Unterseiten von
+    /// schräg unten, bei Stützen von der Seite – jeweils die Richtung, aus der möglichst viel der
+    /// Zone frei zu sehen ist. Fehlt in älteren Karten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_dir: Option<[f32; 3]>,
     /// Betroffene Stützen.
     pub supports: Vec<u32>,
     /// Betroffene Dreiecke des Modells fürs Overlay – Indizes in `faces` des an [`risks_full`]
@@ -400,6 +417,7 @@ fn risks_impl(model: &Mesh, set: &SupportSet, report: &SupportReport, analysis: 
 
     let mut zones: Vec<RiskZone> = merge(raw).into_iter().map(|r| r.finish(&b, set, q_min_pct)).collect();
     attach_faces(&m, &mut zones);
+    attach_views(&g, &m, set, &mut zones);
     zones.sort_by(|a, b| b.level.cmp(&a.level).then(severity(b).total_cmp(&severity(a))).then(a.kind.cmp(&b.kind)));
     for (i, z) in zones.iter_mut().enumerate() {
         z.id = i as u32 + 1;
@@ -492,8 +510,151 @@ fn attach_faces(m: &Mesh, zones: &mut [RiskZone]) {
             })
             .collect();
         out.sort_unstable();
+        // Mulden: Hülle auf die gefundenen Dreiecke (samt Ort) schrumpfen – der Suchbereich ist
+        // absichtlich großzügig (Kreis der größten Fläche), bei schrägen Mulden oft so groß wie
+        // das ganze Modell; „Zeigen“ soll die Mulde zeigen, nicht das Modell
+        if rule == FaceRule::Inward && !out.is_empty() {
+            let at = V3::from(zone.at_mm);
+            let (mut blo, mut bhi) = (at, at);
+            for &i in &out {
+                blo = blo.inf(&faces[i as usize].lo);
+                bhi = bhi.sup(&faces[i as usize].hi);
+            }
+            zone.box_mm = Some([blo.into(), bhi.into()]);
+            zone.radius_mm = hull_radius(at, blo, bhi);
+        }
         zone.faces = out;
     }
+}
+
+/// Radius um `at`, der die Hülle `[lo, hi]` ganz umschließt (mindestens [`MIN_RADIUS_MM`]).
+fn hull_radius(at: V3, lo: V3, hi: V3) -> f32 {
+    [lo.x, hi.x]
+        .iter()
+        .flat_map(|&x| [lo.y, hi.y].map(|y| (x, y)))
+        .flat_map(|(x, y)| [lo.z, hi.z].map(|z| (V3::new(x, y, z) - at).norm()))
+        .fold(MIN_RADIUS_MM, f32::max)
+}
+
+/// Richtungen für die Blickrichtung je Zone (Fibonacci-Kugel).
+const VIEW_DIRS: usize = 160;
+/// Höchstzahl Stichproben je Zone (Dreiecke bzw. Stützen) für die Blickrichtung.
+const VIEW_SAMPLES: usize = 12;
+
+/// Blickrichtung je Zone für „Zeigen“ ([`RiskZone::view_dir`]): Aus welcher Richtung sind
+/// möglichst viele Stichpunkte der Zone frei zu sehen (Strahl verlässt das Raster des Modells
+/// ohne Material zu treffen), möglichst nah an der Wunschrichtung ihrer Art?
+///
+/// Wunschrichtung: Mulden (Saugnapf, Harzfalle, Hohlraum) die Öffnung – Mittel der freien
+/// Richtungen aus der Mulde heraus, ersatzweise die mittlere Normale ihrer Dreiecke (zeigt vom
+/// Muldenboden zur Öffnung); Unterseiten (Überhang, Fläche je Spitze, Insel, flache Unterseite)
+/// schräg von unten; Stützen-Zonen von der Seite, leicht von unten; Querschnitte (Halt,
+/// Abzugsfläche) von der Seite, leicht von oben. „Seite“ ist die Seite des Modells, auf der die
+/// Zone liegt (mittig: vorne).
+fn attach_views(g: &Grid, m: &Mesh, set: &SupportSet, zones: &mut [RiskZone]) {
+    if zones.is_empty() || g.layers.is_empty() {
+        return;
+    }
+    let dirs = fibonacci_sphere(VIEW_DIRS);
+    let b = m.bounds();
+    let mid = (V3::from(b.min) + V3::from(b.max)) * 0.5;
+    let size = (V3::from(b.max) - V3::from(b.min)).xy().norm().max(1.0);
+    let step = 1.5 * g.voxel.max(g.layer);
+    for z in zones.iter_mut() {
+        let at = V3::from(z.at_mm);
+        // Stichpunkte in der Luft vor der Zone
+        let mut pts: Vec<V3> = Vec::new();
+        let every = |n: usize| n.div_ceil(VIEW_SAMPLES).max(1);
+        for &f in z.faces.iter().step_by(every(z.faces.len())) {
+            let f = f as usize;
+            if f < m.faces.len() {
+                let t = m.tri(f);
+                pts.push((t[0] + t[1] + t[2]) / 3.0 + m.normal(f) * step);
+            }
+        }
+        for s in z.supports.iter().step_by(every(z.supports.len())).filter_map(|&id| set.get(id)) {
+            pts.push((V3::from(s.contact) + V3::from(s.landing)) * 0.5);
+        }
+        pts.push(at);
+        pts.retain(|p| !solid(g, *p));
+        // Anteil freier Stichpunkte je Richtung
+        let vis: Vec<f32> = dirs
+            .iter()
+            .map(|d| if pts.is_empty() { 0.0 } else { pts.iter().filter(|p| escapes(g, **p, *d)).count() as f32 / pts.len() as f32 })
+            .collect();
+        let side = {
+            let h = (at - mid).xy();
+            if h.norm() > 0.1 * size { V3::new(h.x, h.y, 0.0).normalize() } else { -V3::y() }
+        };
+        let pref = match z.kind {
+            RiskKind::SuctionCup | RiskKind::ResinTrap | RiskKind::ClosedVoid => {
+                // nur eine deutliche Richtung zählt (rundum frei bzw. geschlossen: keine)
+                let open: V3 = dirs.iter().zip(&vis).map(|(d, v)| d * *v).sum();
+                let open_sum: f32 = vis.iter().sum();
+                let faces = || z.faces.iter().map(|&f| f as usize).filter(|&f| f < m.faces.len());
+                let normal: V3 = faces().map(|f| m.normal(f) * m.face_area(f)).sum();
+                let area: f32 = faces().map(|f| m.face_area(f)).sum();
+                [(open, 0.1 * open_sum), (normal, 0.2 * area)]
+                    .into_iter()
+                    .find(|(v, min)| v.norm() > min.max(1e-6))
+                    .map_or(side, |(v, _)| v.normalize())
+            }
+            RiskKind::Span | RiskKind::TipLoad | RiskKind::Island | RiskKind::FlatUnderside => (side * 0.8 - V3::z()).normalize(),
+            RiskKind::Slender | RiskKind::LongSupport | RiskKind::Cosmetic => (side - V3::z() * 0.25).normalize(),
+            RiskKind::Hold | RiskKind::PeelArea => (side + V3::z() * 0.35).normalize(),
+        };
+        // frei sichtbar zählt doppelt, Nähe zur Wunschrichtung einfach
+        let pref_vis = if pts.is_empty() { 0.0 } else { pts.iter().filter(|p| escapes(g, **p, pref)).count() as f32 / pts.len() as f32 };
+        let best = dirs
+            .iter()
+            .zip(&vis)
+            .map(|(d, v)| (*d, 2.0 * v + d.dot(&pref)))
+            .fold((pref, 2.0 * pref_vis + 1.0), |a, b| if b.1 > a.1 + 1e-6 { b } else { a })
+            .0;
+        z.view_dir = Some(best.into());
+    }
+}
+
+/// `n` gleichmäßig verteilte Einheitsvektoren.
+fn fibonacci_sphere(n: usize) -> Vec<V3> {
+    let g = std::f32::consts::PI * (3.0 - 5f32.sqrt());
+    (0..n)
+        .map(|i| {
+            let z = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+            let r = (1.0 - z * z).sqrt();
+            let t = g * i as f32;
+            V3::new(r * t.cos(), r * t.sin(), z)
+        })
+        .collect()
+}
+
+/// Liegt `p` in Material (Raster des Modells)? Außerhalb des Rasters: nein.
+fn solid(g: &Grid, p: V3) -> bool {
+    let (x, y) = g.to_px(p.x, p.y);
+    let k = (p.z / g.layer).floor();
+    if x < 0 || y < 0 || k < 0.0 || x as usize >= g.w || y as usize >= g.h || k as usize >= g.layers.len() {
+        return false;
+    }
+    g.layers[k as usize][g.idx(x as usize, y as usize)] != 0
+}
+
+/// Verlässt der Strahl von `p` in Richtung `d` das Raster, ohne Material zu treffen?
+fn escapes(g: &Grid, p: V3, d: V3) -> bool {
+    let step = 0.7 * g.voxel.min(g.layer);
+    let lo = V3::new(g.origin[0], g.origin[1], 0.0);
+    let hi = V3::new(g.origin[0] + g.w as f32 * g.voxel, g.origin[1] + g.h as f32 * g.voxel, g.layers.len() as f32 * g.layer);
+    let n = ((hi - lo).norm() / step).ceil() as usize + 2;
+    // erster Schritt aus dem Stichpunkt heraus (er selbst liegt in der Luft)
+    for i in 1..=n {
+        let q = p + d * (i as f32 * step);
+        if (0..3).any(|k| q[k] < lo[k] || q[k] > hi[k]) {
+            return true;
+        }
+        if solid(g, q) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Stufe für „größer ist schlechter“.
@@ -631,11 +792,7 @@ impl Raw {
         }
         lo = lo.inf(&at);
         hi = hi.sup(&at);
-        let radius = [lo.x, hi.x]
-            .iter()
-            .flat_map(|&x| [lo.y, hi.y].map(|y| (x, y)))
-            .flat_map(|(x, y)| [lo.z, hi.z].map(|z| (V3::new(x, y, z) - at).norm()))
-            .fold(MIN_RADIUS_MM, f32::max);
+        let radius = hull_radius(at, lo, hi);
         RiskZone {
             id: 0,
             kind: self.kind,
@@ -646,6 +803,7 @@ impl Raw {
             z_mm: self.z,
             radius_mm: radius,
             box_mm: Some([lo.into(), hi.into()]),
+            view_dir: None,
             supports: self.supports,
             faces: self.faces,
             text,
@@ -841,11 +999,11 @@ fn print_risks(a: &Analysis, b: &Aabb, th: &RiskThresholds, out: &mut Vec<Raw>) 
         }
     }
     let void = [th.closed_void_mm3, th.closed_void_mm3];
-    for p in a.closed_cavities.iter().filter(|p| p.volume_mm3 >= th.closed_void_mm3) {
-        out.push(pocket(RiskKind::ClosedVoid, Level::Red, p.volume_mm3, void, p, Fix::CadHole));
+    for p in a.closed_cavities.iter().filter(|p| th.closed_void_level(p.volume_mm3) != Level::Green) {
+        out.push(pocket(RiskKind::ClosedVoid, th.closed_void_level(p.volume_mm3), p.volume_mm3, void, p, Fix::CadHole));
     }
     for p in &a.resin_traps {
-        let level = at_least(p.volume_mm3, th.resin_trap_mm3);
+        let level = th.resin_trap_level(p.volume_mm3);
         if level != Level::Green {
             out.push(pocket(RiskKind::ResinTrap, level, p.volume_mm3, th.resin_trap_mm3, p, Fix::Tilt));
         }
@@ -1522,6 +1680,43 @@ mod tests {
         assert_eq!(at_least(50.0, [10.0, 50.0]), Level::Red);
         let th = RiskThresholds::default();
         assert_eq!((th.suction_cup_mm2, th.closed_void_mm3, th.resin_trap_mm3, th.peel_area_mm2), ([10.0, 50.0], 50.0, [100.0, 500.0], [1500.0, 3000.0]));
+        // P9e: Stufen für die Lagekarte des MCP aus denselben Schwellen
+        let lv = |f: fn(&RiskThresholds, f32) -> Level, xs: [f32; 4]| xs.map(|x| f(&th, x));
+        use Level::{Green as G, Red as R, Yellow as Y};
+        assert_eq!(lv(RiskThresholds::resin_trap_level, [99.0, 100.0, 499.0, 2510.0]), [G, Y, Y, R]);
+        assert_eq!(lv(RiskThresholds::closed_void_level, [0.0, 49.9, 50.0, 9000.0]), [G, G, R, R]);
+        assert_eq!(lv(RiskThresholds::suction_level, [9.9, 10.0, 49.9, 50.0]), [G, Y, Y, R]);
+        assert_eq!(lv(RiskThresholds::peel_level, [1499.0, 1500.0, 3000.0, 3001.0]), [G, Y, Y, R]);
+    }
+
+    /// P9a: Blickrichtung für „Zeigen“ – bei Mulden in die Öffnung hinein (Becher gekippt wie im
+    /// Befund: Harzfalle; Becher schräg mit Öffnung zur Folie: Saugnapf), bei Unterseiten von
+    /// unten. Die Hülle der Mulde liegt in der Mulde (nicht das ganze Modell).
+    #[test]
+    fn view_dir_looks_into_the_opening() {
+        let m = tm::cup();
+        for (rot, kind) in [([180.0, -45.0, 180.0], RiskKind::ResinTrap), ([0.0, 45.0, 0.0], RiskKind::SuctionCup), ([180.0, 0.0, 0.0], RiskKind::ResinTrap), ([0.0; 3], RiskKind::SuctionCup)] {
+            let (_, map) = run(&m, rot, &SupportParams::default(), &Cosmetic::default());
+            let z = map.zones.iter().find(|z| z.kind == kind).unwrap_or_else(|| panic!("{rot:?}: {kind:?} fehlt"));
+            // Öffnung des Bechers: seine Achse +Z, gedreht
+            let open = meshkit::rotation_from_deg(rot) * V3::z();
+            let v = V3::from(z.view_dir.expect("Blickrichtung"));
+            assert!((v.norm() - 1.0).abs() < 1e-4);
+            assert!(v.dot(&open) > 0.9, "{rot:?}: Blick {v:?} nicht in die Öffnung {open:?}");
+            // Hülle: Innenraum des Bechers (Ø 20 mm, 18 mm tief), nicht der ganze Becher (Ø 24 mm)
+            let [lo, hi] = z.box_mm.unwrap();
+            let size = V3::from(hi) - V3::from(lo);
+            let (b, _) = m.oriented(rot);
+            let whole = V3::from(b.bounds().max) - V3::from(b.bounds().min);
+            assert!(size.norm() < 0.95 * whole.norm(), "{rot:?}: Hülle {size:?} ≈ Modell {whole:?}");
+        }
+        // Unterseite (Überhang am Napf-Boden): von unten
+        let (_, map) = run(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let under: Vec<&RiskZone> = map.zones.iter().filter(|z| matches!(z.kind, RiskKind::Span | RiskKind::TipLoad)).collect();
+        assert!(!under.is_empty(), "{:#?}", map.zones);
+        for z in under {
+            assert!(z.view_dir.unwrap()[2] < -0.3, "{:?}: {:?}", z.kind, z.view_dir);
+        }
     }
 
     /// Becher umgedreht (Öffnung nach unten, gestützt): Harzfalle ≈ 5.650 mm³ ≥ 500 → Rot.
@@ -1673,6 +1868,8 @@ mod tests {
                     assert!((V3::from(c) - at).norm() <= z.radius_mm + eps, "{name} {:?}: Hülle größer als Radius", z.kind);
                 }
                 assert!(z.faces.windows(2).all(|w| w[0] < w[1]) && z.faces.iter().all(|&f| (f as usize) < m.faces.len()));
+                let v = V3::from(z.view_dir.expect("Blickrichtung"));
+                assert!((v.norm() - 1.0).abs() < 1e-4, "{name} {:?}: Blickrichtung {v:?}", z.kind);
                 match face_rule(z.kind) {
                     Some(_) => assert!(!z.faces.is_empty(), "{name} {:?}: keine Dreiecke", z.kind),
                     None if z.kind == RiskKind::FlatUnderside => assert!(!z.faces.is_empty()),
@@ -1735,6 +1932,9 @@ mod tests {
             }
         }
         assert!(floor > 0 && wall > 0, "Boden {floor}, Wand {wall}");
+        // Hülle = Napf-Fläche (P9a: nicht der Suchkreis ×1,3)
+        let [lo, hi] = z.box_mm.unwrap();
+        assert!(lo[0] >= -10.0 - 1e-3 && hi[0] <= 10.0 + 1e-3 && lo[2] >= 2.0 - 1e-3 && hi[2] <= 20.0 + 1e-3, "{lo:?} {hi:?}");
         // Anker in der Mulde
         assert!(V3::from(z.at_mm).xy().norm() < 1.0 && z.at_mm[2] > 2.0 && z.at_mm[2] < 20.0, "{:?}", z.at_mm);
     }
@@ -1747,11 +1947,12 @@ mod tests {
         let map = risks_full(&m, &set, &r, &RiskThresholds::default());
         let mut v = serde_json::to_value(&map.zones[0]).unwrap();
         assert!(v.get("faces").is_some() && v.get("radius_mm").is_some());
-        for k in ["radius_mm", "box_mm", "faces"] {
+        assert!(v.get("view_dir").is_some());
+        for k in ["radius_mm", "box_mm", "faces", "view_dir"] {
             v.as_object_mut().unwrap().remove(k);
         }
         let old: RiskZone = serde_json::from_value(v).unwrap();
-        assert_eq!((old.radius_mm, old.box_mm, old.faces.len()), (0.0, None, 0));
+        assert_eq!((old.radius_mm, old.box_mm, old.faces.len(), old.view_dir), (0.0, None, 0, None));
         assert_eq!(old.text, map.zones[0].text);
     }
 }
