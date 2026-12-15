@@ -249,6 +249,25 @@ fn json<T: serde::Serialize>(r: Result<T, McpError>) -> Result<CallToolResult, M
     }
 }
 
+/// Wie [`json`]; ein Hinweis aus dem Abgleich mit ORSA steht als Text davor.
+fn json_noted<T: serde::Serialize>(r: Result<(T, Option<String>), McpError>) -> Result<CallToolResult, McpError> {
+    match r {
+        Ok((v, note)) => noted(json(Ok(v)), note),
+        Err(e) => json::<()>(Err(e)),
+    }
+}
+
+/// Hinweis (z. B. „Stützen aus ORSA übernommen: 2179“) vor den Inhalt eines Ergebnisses setzen.
+fn noted(r: Result<CallToolResult, McpError>, note: Option<String>) -> Result<CallToolResult, McpError> {
+    let mut r = r?;
+    if let Some(n) = note
+        && r.is_error != Some(true)
+    {
+        r.content.insert(0, ContentBlock::text(n));
+    }
+    Ok(r)
+}
+
 impl Server {
     fn new() -> Self {
         // Drucker kommt ausschließlich aus der Auswahl in mslicer – der Live-Kanal setzt ihn nicht.
@@ -284,6 +303,10 @@ impl Server {
                     if p.scene {
                         if let Some((title, objs)) = s.live_scene() {
                             live.scene(&title, &objs);
+                            // Stand der Stützen in ORSA danach: eigene Änderung ist der neueste
+                            if live.status().enabled {
+                                s.remember_orsa(live);
+                            }
                         }
                     }
                     if p.cards {
@@ -305,6 +328,32 @@ impl Server {
         .await
         .map_err(|e| McpError::internal_error(e.to_string(), None))?
         .map_err(err)
+    }
+
+    /// Wie [`Self::with`], gleicht vorher die Stützen mit ORSA ab ([`Session::sync_from_orsa`]):
+    /// im Menüband erzeugte oder bearbeitete Stützen gelten dann auch hier. Liefert zusätzlich
+    /// den Hinweis dazu (auch einem Fehler vorangestellt).
+    async fn with_sync<T: Send + 'static>(
+        &self,
+        name: &'static str,
+        f: impl FnOnce(&mut Session) -> anyhow::Result<T> + Send + 'static,
+        push: impl FnOnce(&Session, &T) -> Push + Send + 'static,
+    ) -> Result<(T, Option<String>), McpError> {
+        self.with_live(
+            name,
+            move |s, live| {
+                let note = s.sync_from_orsa(live);
+                match f(s) {
+                    Ok(v) => Ok((v, note)),
+                    Err(e) => Err(match note {
+                        Some(n) => anyhow::anyhow!("{n} – {e:#}"),
+                        None => e,
+                    }),
+                }
+            },
+            move |s, (v, _)| push(s, v),
+        )
+        .await
     }
 
     /// Reine Anfrage an ORSA (ohne Sitzung und Statuszeile).
@@ -375,7 +424,7 @@ impl Server {
 aus mslicer_models) mit Lage, Drehung und Skalierung wie in ORSA und lädt es wie load_mesh (setzt die Sitzung \
 zurück). Ergebnis wie load_mesh.")]
     async fn load_from_mslicer(&self, Parameters(a): Parameters<LoadFromMslicerArgs>) -> Result<CallToolResult, McpError> {
-        json(
+        json_noted(
             self.with_live(
                 "load_from_mslicer",
                 move |s, live| {
@@ -384,9 +433,11 @@ zurück). Ergebnis wie load_mesh.")]
                         cmd["name"] = json!(name);
                     }
                     let v = live.request(cmd)?;
-                    s.load_from_mslicer(&v, a.cosmetic)
+                    let info = s.load_from_mslicer(&v, a.cosmetic)?;
+                    // dort schon vorhandene Stützen (Menüband) gleich mit übernehmen
+                    Ok((info, s.sync_from_orsa(live)))
                 },
-                |_, i| loaded(i),
+                |_, (i, _)| loaded(i),
             )
             .await,
         )
@@ -496,10 +547,12 @@ Bei einem Modell aus ORSA erscheint eine neue Rotation dort nur als VORSCHAU (Or
             .with_live(
                 "analyze",
                 move |s, live| {
+                    // Stützen aus ORSA kennen, bevor die Szene sie wieder an ORSA schickt
+                    let note = s.sync_from_orsa(live);
                     let preview = a.preview.unwrap_or_else(|| s.default_preview(a.rotation_deg, live.status().enabled));
-                    s.analyze_with_preview(a.rotation_deg, a.params, a.cosmetic, preview)
+                    s.analyze_with_preview(a.rotation_deg, a.params, a.cosmetic, preview).map(|a| (a, note))
                 },
-                |s, a| {
+                |s, (a, _)| {
                     let r = a.rotation_deg;
                     let prefix = if s.preview { "Vorschau " } else { "" };
                     Push::scene(format!(
@@ -512,13 +565,13 @@ Bei einem Modell aus ORSA erscheint eine neue Rotation dort nur als VORSCHAU (Or
             .await;
         // Vorschau-Kennzeichen ins Ergebnis, damit Claude weiß, dass noch nichts übernommen ist
         let preview = self.state.lock().map(|g| g.s.preview).unwrap_or(false);
-        json(r.map(|a| {
+        json_noted(r.map(|(a, note)| {
             let mut v = serde_json::to_value(a).unwrap_or(Value::Null);
             if preview {
                 v["preview"] = json!(true);
                 v["next"] = json!("Vorschau in ORSA – Zug beenden; der Nutzer klickt „Übernehmen“ oder „Verwerfen“ (kommt als Chat-Nachricht), dann apply_orientation");
             }
-            v
+            (v, note)
         }))
     }
 
@@ -560,8 +613,9 @@ oder ausdrücklich im Text); hat er schon in ORSA geklickt, gleicht es nur die S
 und per Raster verifizieren. `preset` fine/normal/heavy wie im ORSA-Menüband (gleiches Preset → gleiche Stützen), \
 `params` nur für abweichende Einzelwerte. Report listet Stützen (IDs, Kontakt im Analyse-Rahmen) und ungestützte Inseln.")]
     async fn generate_supports(&self, Parameters(a): Parameters<GenerateArgs>) -> Result<CallToolResult, McpError> {
-        json(
-            self.with("generate_supports", move |s| s.generate_supports(a.rotation_deg, Some(a.support_params()?)), |_, r| {
+        // vorher abgleichen: im Menüband gesperrte Stützen bleiben erhalten
+        json_noted(
+            self.with_sync("generate_supports", move |s| s.generate_supports(a.rotation_deg, Some(a.support_params()?)), |_, r| {
                 Push::scene(format!(
                     "{} Stützen ({} auf Modell), offene Inseln {}, längste {:.0} mm",
                     r.count, r.on_model, r.unsupported_islands.len(), r.max_support_length_mm
@@ -577,8 +631,8 @@ move {id,x,y,z?}, set_size {ids,tip_diameter_mm?,shaft_diameter_mm?}, support_is
 Danach automatische Verifikation.")]
     async fn edit_supports(&self, Parameters(a): Parameters<EditArgs>) -> Result<CallToolResult, McpError> {
         let n_ops = a.ops.len();
-        json(
-            self.with("edit_supports", move |s| s.edit_supports(&a.ops), move |_, r| {
+        json_noted(
+            self.with_sync("edit_supports", move |s| s.edit_supports(&a.ops), move |_, r| {
                 Push::scene(format!("{n_ops} Änderung(en) → {} Stützen, offene Inseln {}", r.count, r.unsupported_islands.len()))
             })
             .await,
@@ -589,16 +643,17 @@ Danach automatische Verifikation.")]
 (z. B. „Lange, dünne Stütze hinten links“), Kennzahl, Ort (at_mm, Analyse-Rahmen), Vorschlag `fix` und fertige \
 `ops` für edit_supports. Kennzahlen: Spannweite, Fläche je Spitze, Schlankheit, Halt-Quote q(z), Sichtflächen, \
 Inseln. Schwellen sind Startwerte (unkalibriert) – Ergebnis nie „druckfertig“ nennen. Rot: zuerst Preset/Parameter \
-neu generieren, sonst ≤ 10 Ops aus `ops`; Gelb nur nennen.")]
+neu generieren, sonst ≤ 10 Ops aus `ops`; Gelb nur nennen. Im ORSA-Menüband erzeugte oder bearbeitete Stützen \
+übernimmt es vorher selbst (Hinweis „Stützen aus ORSA übernommen: N“), auch ohne geladenes Modell.")]
     async fn support_risks(&self, Parameters(a): Parameters<RisksArgs>) -> Result<CallToolResult, McpError> {
         let top = a.top.unwrap_or(5).clamp(1, 20);
-        json(
-            self.with("support_risks", |s| s.support_risks(), |_, m| {
+        json_noted(
+            self.with_sync("support_risks", |s| s.support_risks(), |_, m| {
                 let n = m.zones.len();
                 Push::status(if n == 0 { m.tag() } else { format!("{} – {n} Zone(n)", m.tag()) })
             })
             .await
-            .map(|m| risks_json(&m, top)),
+            .map(|(m, note)| (risks_json(&m, top), note)),
         )
     }
 
@@ -609,8 +664,8 @@ magenta, Stützen/Raft grün, Inseln rote Punkte, Plattformgitter 5 mm).")]
         let overlay = a.overlay.unwrap_or_default();
         let size = a.size.unwrap_or(768);
         let save_dir = a.save_dir.clone();
-        let imgs = match self
-            .with("render", move |s| s.render(&views, &overlay, size), |_, imgs| {
+        let (imgs, note) = match self
+            .with_sync("render", move |s| s.render(&views, &overlay, size), |_, imgs| {
                 let names: Vec<String> = imgs.iter().map(|(v, _)| format!("{v:?}").to_lowercase()).collect();
                 Push::status(format!("Ansichten geprüft: {}", names.join(", ")))
             })
@@ -632,14 +687,14 @@ magenta, Stützen/Raft grün, Inseln rote Punkte, Plattformgitter 5 mm).")]
         }
         let names: Vec<String> = imgs.iter().map(|(v, _)| format!("{v:?}").to_lowercase()).collect();
         content.insert(0, ContentBlock::text(format!("Ansichten: {} {}", names.join(", "), if saved.is_empty() { String::new() } else { format!("(gespeichert: {})", saved.join(", ")) })));
-        Ok(CallToolResult::success(content))
+        noted(Ok(CallToolResult::success(content)), note)
     }
 
     #[tool(description = "Modell (+ Stützen/Raft, falls vorhanden) mit ORSA zu .goo slicen, Datei zurücklesen und prüfen. \
 Verweigert, solange ungestützte Inseln existieren.")]
     async fn slice(&self, Parameters(a): Parameters<SliceArgs>) -> Result<CallToolResult, McpError> {
-        json(
-            self.with("slice", move |s| s.slice(a.profile.as_deref().unwrap_or("mslicer"), &a.out, a.offset_mm), |_, r| Push {
+        json_noted(
+            self.with_sync("slice", move |s| s.slice(a.profile.as_deref().unwrap_or("mslicer"), &a.out, a.offset_mm), |_, r| Push {
                 status: format!("{} Schichten, {:.0} min, {:.1} ml → {}", r.layers, r.print_time_min, r.resin_ml, r.output),
                 scene: false,
                 sliced: Some(r.output.clone().into()),
@@ -662,8 +717,11 @@ live im ORSA-Fenster, inkl. Protokoll unten rechts.")]
                 "open" => {
                     live.open()?;
                     live.status_line("Live-Ansicht geöffnet");
+                    // Stützen aus ORSA kennen, bevor die Szene sie überschreibt
+                    s.sync_from_orsa(live);
                     if let Some((title, objs)) = s.live_scene() {
                         live.scene(&title, &objs);
+                        s.remember_orsa(live);
                     }
                     live.card("model", cards::model(s));
                     live.card("orient", cards::orient(s));
@@ -689,7 +747,7 @@ live im ORSA-Fenster, inkl. Protokoll unten rechts.")]
     router = self.tool_router,
     name = "orsa",
     version = "0.1.0",
-    instructions = "Resin-Slicer-Werkzeuge (ORSA). Ablauf: load_from_mslicer (Modell aus ORSA; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) (in ORSA nur Vorschau; Nutzer uebernimmt, dann apply_orientation) -> generate_supports(preset) -> support_risks (Ampel, Top-Zonen mit ops) -> render (Overlays pruefen) -> edit_supports -> slice. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie ORSA). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
+    instructions = "Resin-Slicer-Werkzeuge (ORSA). Ablauf: load_from_mslicer (Modell aus ORSA; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) (in ORSA nur Vorschau; Nutzer uebernimmt, dann apply_orientation) -> generate_supports(preset) -> support_risks (Ampel, Top-Zonen mit ops) -> render (Overlays pruefen) -> edit_supports -> slice. Stuetzen aus dem ORSA-Menueband (erzeugt, gesetzt, geloescht) uebernehmen die Stuetzen-Werkzeuge (support_risks, edit_supports, generate_supports, render, slice, analyze) automatisch, samt Modell. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie ORSA). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
 )]
 impl ServerHandler for Server {}
 
@@ -814,6 +872,36 @@ mod tests {
             .expect("tip");
         assert_eq!(tip["options"], json!(["Oben", "Vorne"]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// S1 über das Werkzeug: support_risks ohne geladenes Modell kennt die im ORSA-Menüband
+    /// erzeugten Stützen (Hinweis im Ergebnis) statt „Keine Stützen“; beim nächsten Aufruf kein
+    /// Hinweis mehr. load_from_mslicer übernimmt sie gleich mit.
+    #[tokio::test]
+    async fn support_risks_uses_ribbon_supports() {
+        let (path, exported, triangles) = session::tests::orsa_world_model();
+        let (ribbon, _) = supportgen::generate(&exported, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let state = Arc::new(Mutex::new(session::tests::FakeOrsa { set: Some(ribbon.clone()), rotation: [0.0; 3] }));
+        let (port, _rx) = session::tests::fake_orsa(path, triangles, state);
+        let server = Server {
+            state: Arc::new(Mutex::new(State { s: Session::default(), live: LiveLink::new(false, port, None) })),
+            tool_router: Server::tool_router(),
+        };
+        let text = |r: &CallToolResult, i: usize| -> String {
+            serde_json::to_value(&r.content[i]).unwrap()["text"].as_str().unwrap_or_default().to_owned()
+        };
+        let r = server.support_risks(Parameters(RisksArgs { top: None })).await.unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        let note = text(&r, 0);
+        assert!(note.contains(&format!("Stützen aus ORSA übernommen: {}", ribbon.supports.len())), "{note}");
+        let risks: Value = serde_json::from_str(&text(&r, 1)).unwrap();
+        assert!(risks["level"].is_string(), "{risks}");
+        let r = server.support_risks(Parameters(RisksArgs { top: None })).await.unwrap();
+        assert_eq!(r.content.len(), 1, "unverändert: kein Hinweis");
+
+        let r = server.load_from_mslicer(Parameters(LoadFromMslicerArgs { name: None, cosmetic: None })).await.unwrap();
+        assert!(text(&r, 0).contains("übernommen"), "{r:?}");
+        assert_eq!(server.state.lock().unwrap().s.supports.as_ref().map(|s| s.supports.len()), Some(ribbon.supports.len()));
     }
 
     /// Sichtflächen aus ORSA: load_from_mslicer übernimmt gespeicherte, die Live-Szene verweist

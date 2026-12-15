@@ -132,19 +132,21 @@ pub fn supports(s: &Session) -> Option<Value> {
     let open = r.unsupported_islands.len();
     let mut blocks = Vec::new();
     if let Some(m) = &s.risks {
-        let mut rows: Vec<Value> = m.top(3).iter().map(|z| row_tone(&z.text, z.value_text.clone(), true)).collect();
-        if m.zones.len() > 3 {
-            rows.push(row("Weitere Risiken", (m.zones.len() - 3).to_string()));
-        }
+        // Texte zentral aus der Engine (dieselben wie in der Halt-Karte von ORSA)
+        let shown = m.top(3).len();
+        let rows: Vec<Value> = (m.summary_de(3).into_iter().enumerate())
+            .map(|(i, [a, b])| if i < shown { row_tone(&a, b, true) } else { row(&a, b) })
+            .collect();
         blocks.push(block("Risiken", &m.tag(), rows));
     }
-    let mut check = vec![row("Stützen", format!("{} ({} auf dem Modell)", r.count, r.on_model))];
+    let n = supportgen::risk::thousands_de;
+    let mut check = vec![row("Stützen", format!("{} ({} auf dem Modell)", n(r.count), n(r.on_model)))];
     if let (Some(q), Some(m)) = (r.min_hold_pct, &s.risks) {
         check.push(row_tone("Halt-Quote (min.)", format!("{} % (Ziel {} %)", de(q, 2), de(m.q_min_pct, 1)), q < m.q_min_pct));
     }
     check.extend([
-        row_tone("Inseln ohne Halt", open.to_string(), open > 0),
-        row_tone("Kontakte auf Sichtflächen", r.contacts_on_cosmetic.to_string(), r.contacts_on_cosmetic > 0),
+        row_tone("Inseln ohne Halt", n(open), open > 0),
+        row_tone("Kontakte auf Sichtflächen", n(r.contacts_on_cosmetic), r.contacts_on_cosmetic > 0),
         row_tone("Längste Stütze", format!("{} mm", de(r.max_support_length_mm, 0)), r.max_support_length_mm >= 40.0),
     ]);
     blocks.push(block("Ergebnis der Prüfung", if open == 0 { "" } else { "offen" }, check));
@@ -218,6 +220,26 @@ mod tests {
         let c = supports(&s).unwrap();
         assert_eq!(c["blocks"][0]["tag"], "Keine Risiken erkannt · unkalibriert");
         assert!(c["blocks"][0]["rows"].as_array().unwrap().is_empty());
+    }
+
+    /// Große flache Unterseite: Hinweis der Engine als erste Risiko-Zeile (gleicher Text wie in
+    /// ORSA), Stützenzahl mit Tausenderpunkt.
+    #[test]
+    fn supports_card_shows_flat_underside() {
+        let mut s = Session::default();
+        let m = meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::new(40.0, 30.0, 3.0));
+        let (set, rep) = supportgen::generate(&m, [0.0; 3], &Default::default(), &Default::default());
+        let risks = supportgen::risks(&m, &set, &rep, &Default::default());
+        let count = set.supports.len();
+        s.mesh = Some(m);
+        (s.supports, s.support_report, s.risks) = (Some(set), Some(rep), Some(risks.clone()));
+        let c = supports(&s).unwrap();
+        let rows = c["blocks"][0]["rows"].as_array().unwrap();
+        assert_eq!(rows[0][0], supportgen::risk::FLAT_UNDERSIDE_DE);
+        assert_eq!(rows[0][1], risks.flat_underside().unwrap().value_text.as_str());
+        let stuetzen = c["blocks"][1]["rows"][0][1].as_str().unwrap();
+        assert!(count >= 1000 || !stuetzen.contains('.'));
+        assert!(stuetzen.starts_with(&supportgen::risk::thousands_de(count)), "{stuetzen}");
     }
 
     #[test]

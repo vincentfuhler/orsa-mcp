@@ -9,6 +9,7 @@
 //! | Halt-Quote | q(z) wie im Lastnachweis der Erzeugung |
 //! | Sichtfläche | Kontakte auf Sichtflächen, nicht vom Nutzer gesperrt |
 //! | Inseln | Verifikation (Report) |
+//! | Flache Unterseite | größte zusammenhängende, fast waagrechte Abwärtsfläche (mm²) bzw. Stützenzahl |
 //!
 //! Schwellen: [`RiskThresholds`] – Startwerte, **unkalibriert** (Konzept E).
 
@@ -56,6 +57,8 @@ pub enum RiskKind {
     Cosmetic,
     /// Inseln ohne Halt nach der Verifikation.
     Island,
+    /// Große flache Unterseite (Stützenteppich, hohe Abzugskraft): besser kippen.
+    FlatUnderside,
 }
 
 /// Vorschlag zur Behebung.
@@ -88,6 +91,15 @@ pub struct RiskThresholds {
     pub slenderness: [f32; 2],
     /// Halt-Quote als Vielfaches von `min_hold_pct`: Gelb unter `[0]`, Rot unter `[1]`.
     pub hold_of_min: [f32; 2],
+    /// Flache Unterseite: Neigung gegen die Waagrechte (Grad), bis zu der eine nach unten
+    /// zeigende Fläche als „flach“ gilt.
+    pub flat_tilt_deg: f32,
+    /// Flache Unterseite: Gelb ab dieser zusammenhängenden Fläche (mm², nur Gelb).
+    pub flat_underside_mm2: f32,
+    /// Flache Unterseite: Gelb auch über dieser Stützenzahl, sofern eine flache Fläche von
+    /// mindestens `flat_underside_min_mm2` da ist (sonst wäre „flache Unterseite“ falsch).
+    pub flat_underside_supports: usize,
+    pub flat_underside_min_mm2: f32,
 }
 
 impl Default for RiskThresholds {
@@ -98,6 +110,16 @@ impl Default for RiskThresholds {
             area_per_tip: [70.0, 130.0],
             slenderness: [25.0, 40.0],
             hold_of_min: [1.0, 0.5],
+            // Startwerte, unkalibriert: Der 20-mm-Testwürfel (400 mm², ~90 Stützen) ist der
+            // Normalfall „flach gestützt“ und bleibt grün; ab ~25 × 25 mm (600 mm², > 100
+            // Stützen bei 2,5 mm Raster) überwiegen Stützenteppich, Narben und Abzugskraft – ein
+            // Kippen um 30–45° ist dann meist besser (CLAUDE.md: „große flache Unterseiten …
+            // lieber kippen“). 500 Stützen ≙ ~2.500 mm² Unterseite: Auslöser für zerklüftete
+            // flache Flächen, die einzeln unter 600 mm² bleiben (z. B. Schale mit Rippen).
+            flat_tilt_deg: 10.0,
+            flat_underside_mm2: 600.0,
+            flat_underside_supports: 500,
+            flat_underside_min_mm2: 100.0,
         }
     }
 }
@@ -160,6 +182,28 @@ impl RiskMap {
     pub fn count(&self, level: Level) -> usize {
         self.zones.iter().filter(|z| z.level == level).count()
     }
+
+    /// Zeilen der Halt-Karte in Alltagssprache: die ersten `n` Zonen als `[Text, Wert]`, danach
+    /// ggf. „Weitere Risiken“ mit der Anzahl. Gemeinsam für die Karte des MCP und die von ORSA.
+    pub fn summary_de(&self, n: usize) -> Vec<[String; 2]> {
+        let mut rows: Vec<[String; 2]> = self.top(n).iter().map(|z| z.plain_de().map(str::to_owned)).collect();
+        if self.zones.len() > n {
+            rows.push(["Weitere Risiken".to_owned(), thousands_de(self.zones.len() - n)]);
+        }
+        rows
+    }
+
+    /// Zone „Große flache Unterseite“, falls erkannt (Hinweis „Lage vorschlagen“).
+    pub fn flat_underside(&self) -> Option<&RiskZone> {
+        self.zones.iter().find(|z| z.kind == RiskKind::FlatUnderside)
+    }
+}
+
+impl RiskZone {
+    /// `[Text, Wert]` in Alltagssprache, z. B. `["Lange, dünne Stütze hinten links", "28 mm lang, Ø 0,9 mm"]`.
+    pub fn plain_de(&self) -> [&str; 2] {
+        [&self.text, &self.value_text]
+    }
 }
 
 /// Risikokarte für `set` am Modell (Modellkoordinaten, wie `generate`). Inseln ohne Halt kommen
@@ -185,6 +229,7 @@ pub fn risks(model: &Mesh, set: &SupportSet, report: &SupportReport, th: &RiskTh
     for s in set.supports.iter().filter(|s| s.cosmetic && !s.locked) {
         raw.push(Raw::new(RiskKind::Cosmetic, Level::Red, 1.0, [0.0, 0.0], s.contact, vec![s.id], Fix::AskUser));
     }
+    flat_underside(&m, set, th, &mut raw);
     for i in &report.unsupported_islands {
         let at = [i.anchor_mm[0], i.anchor_mm[1], i.z_mm];
         let mut r = Raw::new(RiskKind::Island, Level::Red, i.area_mm2, [0.0, 0.0], at, vec![], Fix::AddNear { x: at[0], y: at[1], z: at[2] });
@@ -232,6 +277,8 @@ fn severity(z: &RiskZone) -> f32 {
     match z.kind {
         RiskKind::Hold => z.limit[0] / z.value.max(1e-6),
         RiskKind::Cosmetic | RiskKind::Island => 10.0 + z.supports.len() as f32,
+        // Kippen behebt meist auch die übrigen gelben Zonen: vor ihnen nennen
+        RiskKind::FlatUnderside => 10.0 + z.value / z.limit[0].max(1e-6),
         _ => z.value / z.limit[0].max(1e-6),
     }
 }
@@ -301,6 +348,10 @@ impl Raw {
             RiskKind::Island => (
                 format!("Teil ohne Halt {loc}"),
                 format!("{} mm² in {} mm Höhe", de(self.value, 1), de(self.at[2], 1)),
+            ),
+            RiskKind::FlatUnderside => (
+                FLAT_UNDERSIDE_DE.to_owned(),
+                format!("{} mm² flach, {} Stützen", thousands_de(self.value.round() as usize), thousands_de(set.supports.len())),
             ),
         };
         RiskZone {
@@ -435,6 +486,93 @@ pub fn place_de(at: [f32; 3], b: &Aabb) -> String {
 /// Zahl mit Komma.
 fn de(x: f32, decimals: usize) -> String {
     format!("{:.*}", decimals, x).replace('.', ",")
+}
+
+/// Ganze Zahl mit Tausenderpunkt („2.179“).
+pub fn thousands_de(n: usize) -> String {
+    let d = n.to_string();
+    let mut out = String::with_capacity(d.len() + d.len() / 3);
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Text der Zone [`RiskKind::FlatUnderside`].
+pub const FLAT_UNDERSIDE_DE: &str = "Große flache Unterseite – Kippen empfohlen";
+
+/// Größte zusammenhängende, fast waagrechte Abwärtsfläche: Fläche (mm²), Schwerpunkt, Hülle
+/// (min, max). Dreiecke hängen über gemeinsame Ecken zusammen (Lage auf 1 µm gerundet, damit
+/// auch unverschweißte Netze zusammenhängen).
+pub(crate) fn largest_flat_underside(m: &Mesh, tilt_deg: f32) -> Option<(f32, V3, V3, V3)> {
+    let cos = tilt_deg.to_radians().cos();
+    let flat: Vec<usize> = (0..m.faces.len()).filter(|&i| m.normal(i).z < -cos).collect();
+    if flat.is_empty() {
+        return None;
+    }
+    let mut key: std::collections::HashMap<[i64; 3], usize> = std::collections::HashMap::new();
+    let mut parent: Vec<usize> = (0..flat.len()).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for (k, &f) in flat.iter().enumerate() {
+        for v in m.tri(f) {
+            let q = [(v.x * 1000.0).round() as i64, (v.y * 1000.0).round() as i64, (v.z * 1000.0).round() as i64];
+            match key.get(&q) {
+                Some(&o) => {
+                    let (a, b) = (find(&mut parent, k), find(&mut parent, o));
+                    if a != b {
+                        parent[a.max(b)] = a.min(b);
+                    }
+                }
+                None => {
+                    key.insert(q, k);
+                }
+            }
+        }
+    }
+    // je Gruppe: Fläche, flächengewichtete Mitte, Hülle
+    let mut groups: BTreeMap<usize, (f32, V3, V3, V3)> = BTreeMap::new();
+    for (k, &f) in flat.iter().enumerate() {
+        let g = find(&mut parent, k);
+        let t = m.tri(f);
+        let a = m.face_area(f);
+        let c = (t[0] + t[1] + t[2]) / 3.0;
+        let e = groups.entry(g).or_insert((0.0, V3::zeros(), V3::repeat(f32::INFINITY), V3::repeat(f32::NEG_INFINITY)));
+        e.0 += a;
+        e.1 += c * a;
+        for v in t {
+            e.2 = e.2.inf(&v);
+            e.3 = e.3.sup(&v);
+        }
+    }
+    let (area, sum, lo, hi) = groups.into_values().max_by(|a, b| a.0.total_cmp(&b.0))?;
+    (area > 0.0).then(|| (area, sum / area, lo, hi))
+}
+
+/// Große flache Unterseite (nur Gelb, Vorschlag: kippen).
+fn flat_underside(m: &Mesh, set: &SupportSet, th: &RiskThresholds, out: &mut Vec<Raw>) {
+    let Some((area, c, lo, hi)) = largest_flat_underside(m, th.flat_tilt_deg) else { return };
+    let many = set.supports.len() > th.flat_underside_supports && area >= th.flat_underside_min_mm2;
+    if area < th.flat_underside_mm2 && !many {
+        return;
+    }
+    // Stützen mit Kontakt auf dieser Fläche (Hülle + 0,5 mm)
+    let ids = set
+        .supports
+        .iter()
+        .filter(|s| (0..3).all(|k| s.contact[k] >= lo[k] - 0.5 && s.contact[k] <= hi[k] + 0.5))
+        .map(|s| s.id)
+        .collect();
+    let lim = [th.flat_underside_mm2, th.flat_underside_mm2];
+    out.push(Raw::new(RiskKind::FlatUnderside, Level::Yellow, area, lim, [c.x, c.y, c.z], ids, Fix::Tilt));
 }
 
 /// Treffer der Spannweiten-Prüfung: je Schicht und zusammenhängender Zone der weiteste Punkt.
@@ -786,14 +924,62 @@ mod tests {
         assert_eq!(place_de([9.0, 0.0, 0.0], &b), "rechts");
     }
 
-    /// 1: flacher Würfel, Normal → grün, Tag ohne Freigabe-Versprechen.
+    /// 1: flacher Würfel, Normal → grün, Tag ohne Freigabe-Versprechen. Seine Unterseite
+    /// (400 mm², ~90 Stützen) liegt unter der Schwelle „große flache Unterseite“.
     #[test]
     fn flat_cube_is_green() {
-        let (_, map) = run(&tm::cube(), [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let (set, map) = run(&tm::cube(), [0.0; 3], &SupportParams::default(), &Cosmetic::default());
         assert_eq!(map.level, Level::Green, "{:#?}", map.zones);
         assert_eq!(map.tag(), "Keine Risiken erkannt · unkalibriert");
         assert!(map.min_hold_pct.unwrap() >= map.q_min_pct);
         assert!(!map.layers.is_empty() && map.layers.len() <= 64);
+        assert!(map.flat_underside().is_none());
+        assert!(map.summary_de(3).is_empty());
+        let (area, ..) = largest_flat_underside(&tm::cube(), 10.0).unwrap();
+        assert!((area - 400.0).abs() < 0.5, "{area}");
+        assert!(area < RiskThresholds::default().flat_underside_mm2);
+        assert!(set.supports.len() <= RiskThresholds::default().flat_underside_supports);
+    }
+
+    /// Flache Platte 40 × 30 mm (1.200 mm²) → gelb „Große flache Unterseite – Kippen empfohlen“,
+    /// Vorschlag Kippen, als erste Zone der Top-3.
+    #[test]
+    fn large_flat_underside_suggests_tilt() {
+        let m = cuboid(V3::zeros(), V3::new(40.0, 30.0, 3.0));
+        let (set, map) = run(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let z = map.flat_underside().expect("flache Unterseite");
+        assert_eq!(z.level, Level::Yellow);
+        assert_eq!(z.text, FLAT_UNDERSIDE_DE);
+        assert!((z.value - 1200.0).abs() < 1.0, "{}", z.value);
+        assert_eq!(z.value_text, format!("1.200 mm² flach, {} Stützen", thousands_de(set.supports.len())));
+        assert!(matches!(z.fix, Fix::Tilt) && z.ops.is_empty());
+        assert!(z.supports.len() > 100, "{}", z.supports.len());
+        assert!(map.level >= Level::Yellow);
+        let rows = map.summary_de(3);
+        assert_eq!(rows[0], [FLAT_UNDERSIDE_DE.to_owned(), z.value_text.clone()]);
+        // gekippt (45° um X): keine flache Unterseite mehr
+        let (_, tilted) = run(&m, [45.0, 0.0, 0.0], &SupportParams::default(), &Cosmetic::default());
+        assert!(tilted.flat_underside().is_none(), "{:#?}", tilted.zones);
+    }
+
+    /// Schwellen: unter der Fläche, aber mehr Stützen als `flat_underside_supports` → Hinweis;
+    /// ohne flache Fläche (Würfel auf der Ecke) nie.
+    #[test]
+    fn flat_underside_thresholds() {
+        let m = tm::cube();
+        let (set, r) = generate(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let few = RiskThresholds { flat_underside_supports: set.supports.len() - 1, ..Default::default() };
+        assert!(risks(&m, &set, &r, &few).flat_underside().is_some());
+        let small = RiskThresholds { flat_underside_mm2: 399.0, ..Default::default() };
+        assert!(risks(&m, &set, &r, &small).flat_underside().is_some());
+        assert!(risks(&m, &set, &r, &RiskThresholds::default()).flat_underside().is_none());
+
+        let corner = cuboid(V3::zeros(), V3::repeat(13.2));
+        let (set, r) = generate(&corner, [45.0, 35.26, 0.0], &SupportParams::default(), &Cosmetic::default());
+        let any = RiskThresholds { flat_underside_mm2: 0.0, flat_underside_supports: 0, ..Default::default() };
+        assert!(risks(&corner, &set, &r, &any).flat_underside().is_none());
+        assert_eq!(thousands_de(2179), "2.179");
+        assert_eq!(thousands_de(12), "12");
     }
 
     /// Ausgedünnte Unterseite: freie Überhänge zwischen den Stützen.

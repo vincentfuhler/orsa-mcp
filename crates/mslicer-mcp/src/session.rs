@@ -43,6 +43,43 @@ pub struct Session {
     pub applied_rotation: [f32; 3],
     /// Stand vor der Vorschau (für „Verwerfen“).
     saved: Option<Saved>,
+    /// Stand der Stützen in ORSA beim letzten Abgleich ([`Self::sync_from_orsa`]): weicht ORSA
+    /// davon ab, hat der Nutzer dort geändert (Menüband) – dann gilt der Stand aus ORSA.
+    orsa_mark: Option<OrsaMark>,
+}
+
+/// Kennung des Stützen-Stands in ORSA (Antwort von `supports`).
+#[derive(Clone, Debug, PartialEq)]
+struct OrsaMark {
+    /// `hash` des `SupportSet` in ORSA (`"none"`: keine passenden Stützen)
+    hash: String,
+    /// Drehung des Modells seit dem Export (`None`: unbekannt)
+    rotation: Option<[f32; 3]>,
+}
+
+impl OrsaMark {
+    fn from_reply(v: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            hash: v["hash"].as_str()?.to_owned(),
+            rotation: serde_json::from_value(v["rotation_deg"].clone()).ok(),
+        })
+    }
+
+    /// Lage und Stützen unverändert?
+    fn same(&self, other: &Self) -> bool {
+        let rot = match (self.rotation, other.rotation) {
+            (Some(a), Some(b)) => same_rotation(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.hash == other.hash && rot
+    }
+}
+
+/// Gleiche Drehung (R = Rz·Ry·Rx) bis auf 0,05°, unabhängig von der Euler-Darstellung.
+fn same_rotation(a: [f32; 3], b: [f32; 3]) -> bool {
+    let d = meshkit::rotation_from_deg(a) * meshkit::rotation_from_deg(b).inverse();
+    d.angle() < 0.05f32.to_radians()
 }
 
 /// Stand vor einer Lage-Vorschau.
@@ -569,6 +606,100 @@ zuerst load_from_mslicer"
 }
 
 impl Session {
+    /// Abgleich mit ORSA vor support-bezogenen Werkzeugen: Hat der Nutzer seit dem letzten
+    /// Abgleich im Menüband Stützen erzeugt, gesetzt oder gelöscht (oder das Modell gedreht),
+    /// gilt der Stand aus ORSA – was zuletzt geändert wurde, gilt. Hat die Sitzung noch kein
+    /// Modell bzw. passt die Lage nicht mehr, wird es dazu wie `load_from_mslicer` geladen.
+    /// Eigene Änderungen gehen wie bisher per Szene an ORSA ([`Self::remember_orsa`] merkt danach
+    /// den Stand dort). Ohne erreichbares ORSA, für ein Modell aus einer Datei und während einer
+    /// Lage-Vorschau: nichts. Liefert einen Hinweis für das Werkzeugergebnis.
+    pub fn sync_from_orsa(&mut self, live: &mut LiveLink) -> Option<String> {
+        if self.preview {
+            return None;
+        }
+        let linked = self.mslicer.as_ref().and_then(|m| m.id);
+        if self.mesh.is_some() && linked.is_none() {
+            return None;
+        }
+        let mut cmd = serde_json::json!({"cmd": "supports"});
+        if let Some(id) = linked {
+            cmd["id"] = serde_json::json!(id);
+        }
+        let v = live.request(cmd).ok()?;
+        let model_id = v["model_id"].as_u64().and_then(|i| u32::try_from(i).ok())?;
+        let mark = OrsaMark::from_reply(&v)?;
+        let same_model = linked == Some(model_id)
+            && self.mesh.is_some()
+            && self.mslicer.as_ref().is_some_and(|m| v["triangles"].as_u64() == Some(m.face_map.len() as u64))
+            && mark.rotation.is_some_and(|r| same_rotation(r, self.applied_rotation));
+        let previous = self.orsa_mark.clone();
+        if previous.as_ref().is_some_and(|p| p.same(&mark)) {
+            return None; // ORSA unverändert: der Stand der Sitzung ist der neuere
+        }
+        let raw = &v["support_set"];
+        if raw.is_null() {
+            // in ORSA keine (passenden) Stützen mehr, zuvor schon abgeglichen: dort gelöscht
+            let removed = previous.as_ref().is_some_and(|p| p.hash != mark.hash)
+                && self.supports.is_some()
+                && linked == Some(model_id);
+            if removed {
+                self.supports = None;
+                self.support_report = None;
+                self.risks = None;
+            }
+            if linked == Some(model_id) {
+                self.orsa_mark = Some(mark);
+            }
+            return removed.then(|| "In ORSA gibt es keine passenden Stützen mehr (gelöscht oder Modell gedreht) – \
+die Sitzung hat jetzt auch keine".to_owned());
+        }
+        if raw["geometry"].as_u64() != Some(supportgen::GEOMETRY_VERSION as u64) {
+            return Some("Stützen aus ORSA nicht übernommen: andere Geometrie-Version (ORSA und orsa-mcp gleich aktuell halten)".into());
+        }
+        let mut set: SupportSet = serde_json::from_value(raw["set"].clone()).ok()?;
+        let mut loaded = None;
+        if !same_model {
+            // Modell fehlt oder liegt in ORSA anders: so laden, wie ORSA es jetzt hat
+            let export = live.request(serde_json::json!({"cmd": "export_model", "id": model_id})).ok()?;
+            if export["id"].as_u64() != Some(model_id as u64) {
+                return None; // ältere ORSA-Version ohne `id`: anderes Modell möglich
+            }
+            let cosmetic = (linked == Some(model_id)).then(|| self.cosmetic.clone());
+            self.load_from_mslicer(&export, cosmetic).ok()?;
+            loaded = self.mslicer.as_ref().map(|m| m.name.clone());
+        }
+        // ORSA liefert den Rahmen von `export_model` (Drehung 0): hier gilt die übernommene Lage
+        set.rotation_deg = self.rotation;
+        let cosmetic = self.effective_cosmetic();
+        let mut tmp = set.clone();
+        let report = supportgen::apply_edits(self.mesh.as_ref()?, &mut tmp, &[], &cosmetic, supportgen::Actor::Assistant).ok()?;
+        let n = set.supports.len();
+        let own = set.supports.iter().filter(|s| s.source == supportgen::Source::Manual).count();
+        self.supports = Some(set);
+        self.support_report = Some(report);
+        let _ = self.update_risks();
+        self.orsa_mark = Some(mark);
+        let mut note = format!("Stützen aus ORSA übernommen: {n}");
+        if own > 0 {
+            note.push_str(&format!(" (davon {own} vom Nutzer gesetzt)"));
+        }
+        if let Some(name) = loaded {
+            note.push_str(&format!(" – Modell „{name}“ dazu aus ORSA geladen"));
+        }
+        Some(note)
+    }
+
+    /// Nach einer Szene an ORSA: Stand dort merken (ORSA hat die Stützen der Sitzung übernommen –
+    /// oder nicht); erst eine spätere Änderung in ORSA zählt dann als neuer.
+    pub fn remember_orsa(&mut self, live: &mut LiveLink) {
+        let Some(id) = self.mslicer.as_ref().and_then(|m| m.id) else { return };
+        if let Ok(v) = live.request(serde_json::json!({"cmd": "supports", "id": id}))
+            && v["model_id"].as_u64() == Some(id as u64)
+        {
+            self.orsa_mark = OrsaMark::from_reply(&v);
+        }
+    }
+
     /// Aktuelle Szene im Druck-Rahmen für die Live-Ansicht (ORSA-GUI).
     pub fn live_scene(&self) -> Option<(String, LiveScene)> {
         let model = self.mesh.as_ref()?;
@@ -690,7 +821,7 @@ pub fn load_profile(name_or_path: &str) -> Result<Profile> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn stl(name: &str) -> String {
@@ -769,6 +900,151 @@ mod tests {
         assert!(!s.preview && s.rotation == [90.0, 0.0, 0.0]);
         let o = s.resolve_preview(&mut live, false).unwrap();
         assert!(o.note.is_some_and(|n| n.contains("keine Vorschau")));
+    }
+
+    /// Fake-ORSA für den Stützen-Abgleich: Modell „Hook“ (ID 7) in Weltlage, Stützen-Stand
+    /// veränderbar (wie Menüband bzw. Übernahme einer Szene).
+    pub(crate) struct FakeOrsa {
+        pub set: Option<SupportSet>,
+        pub rotation: [f32; 3],
+    }
+
+    fn orsa_hash(set: Option<&SupportSet>) -> String {
+        set.map_or("none".into(), |s| format!("{:x}", serde_json::to_string(s).unwrap().len() as u64 * 31 + s.rev))
+    }
+
+    /// Modell wie ORSA es exportiert (verschoben), Pfad der STL und das eingelesene Netz.
+    pub(crate) fn orsa_world_model() -> (String, Mesh, usize) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mslicer_mcp_sync_{}_{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Hook.stl");
+        let mut m = testmodels::island_hook();
+        m.translate(V3::new(30.0, -10.0, 5.0));
+        meshkit::stl::write_binary(&path, &m).unwrap();
+        let (read, _) = meshkit::stl::read_with_face_map(path.to_str().unwrap()).unwrap();
+        (path.display().to_string(), read, m.faces.len())
+    }
+
+    pub(crate) fn fake_orsa(
+        path: String,
+        triangles: usize,
+        state: std::sync::Arc<std::sync::Mutex<FakeOrsa>>,
+    ) -> (u16, std::sync::mpsc::Receiver<serde_json::Value>) {
+        crate::live::tests::fake_gui_with(move |v| {
+            let st = state.lock().unwrap();
+            match v["cmd"].as_str().unwrap() {
+                "supports" => format!(
+                    "ok {}",
+                    serde_json::json!({
+                        "model_id": 7, "name": "Hook", "triangles": triangles, "rotation_deg": st.rotation,
+                        "rev": st.set.as_ref().map(|s| s.rev), "hash": orsa_hash(st.set.as_ref()),
+                        "count": st.set.as_ref().map_or(0, |s| s.supports.len()),
+                        "support_set": st.set.as_ref().map(|s| serde_json::json!({"geometry": supportgen::GEOMETRY_VERSION, "set": s})),
+                    })
+                ),
+                "export_model" => format!(
+                    "ok {}",
+                    serde_json::json!({"path": path, "name": "Hook", "triangles": triangles, "id": 7, "visible_faces": []})
+                ),
+                _ => "ok".into(),
+            }
+        })
+    }
+
+    /// S1: Stützen aus dem ORSA-Menüband kennt die Sitzung ohne Zutun (Modell wird dazu geladen);
+    /// unverändert kein erneutes Übernehmen; Änderungen im Menüband (Stütze gelöscht, alles
+    /// gelöscht) kommen an; eigene Änderungen, die ORSA übernommen hat, bleiben (kein Pingpong).
+    /// Rahmen: dieselben Stützen und dasselbe Druck-Netz wie in ORSA, keine Verschiebung.
+    #[test]
+    fn supports_from_orsa_sync() {
+        let (path, exported, triangles) = orsa_world_model();
+        // Menüband: Engine auf dem Netz in Weltlage, Drehung 0 (= Rahmen von export_model)
+        let (ribbon, _) = supportgen::generate(&exported, [0.0; 3], &supportgen::Preset::Normal.params(), &Cosmetic::default());
+        assert!(ribbon.supports.len() > 5);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FakeOrsa { set: Some(ribbon.clone()), rotation: [0.0; 3] }));
+        let (port, _rx) = fake_orsa(path, triangles, state.clone());
+        let mut live = LiveLink::new(false, port, None);
+
+        let mut s = Session::default();
+        let note = s.sync_from_orsa(&mut live).expect("übernommen");
+        assert!(note.contains(&format!("übernommen: {}", ribbon.supports.len())) && note.contains("geladen"), "{note}");
+        assert_eq!(s.supports.as_ref().unwrap().supports, ribbon.supports, "identische Stützen");
+        assert!(s.support_report.as_ref().unwrap().unsupported_islands.is_empty());
+        assert!(s.support_risks().is_ok(), "Halt-Prüfung kennt die Stützen");
+        assert_eq!(s.sync_from_orsa(&mut live), None, "unverändert");
+
+        // Rahmen-Roundtrip: Szene an ORSA = Stand aus ORSA, Druck-Netz deckungsgleich
+        let (_, scene) = s.live_scene().unwrap();
+        let mut back = scene.support_set.clone().unwrap();
+        back.rotation_deg = [0.0; 3]; // so übernimmt ORSA (`adopt_supports`)
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&ribbon).unwrap());
+        let (want_model, want_sup) = supportgen::print_scene(&exported.oriented([0.0; 3]).0, &ribbon);
+        let sup = scene.objects.iter().find(|o| o.role == Some("supports")).unwrap();
+        let model = scene.objects.iter().find(|o| o.role == Some("model")).unwrap();
+        assert_eq!(sup.mesh.vertices, want_sup.vertices);
+        assert!((V3::from(model.mesh.bounds().min) - V3::from(want_model.bounds().min)).norm() < 1e-4);
+
+        // Menüband: Nutzer löscht eine Stütze → neuer Stand gilt
+        let gone = ribbon.supports[0].id;
+        {
+            let mut st = state.lock().unwrap();
+            let set = st.set.as_mut().unwrap();
+            set.remove(gone);
+            set.rev += 1;
+        }
+        let note = s.sync_from_orsa(&mut live).unwrap();
+        assert!(note.contains(&format!("übernommen: {}", ribbon.supports.len() - 1)) && !note.contains("geladen"), "{note}");
+        assert!(s.supports.as_ref().unwrap().get(gone).is_none());
+
+        // Claude ändert, ORSA übernimmt die Szene: Sitzung bleibt, kein erneutes Übernehmen
+        let other = ribbon.supports[1].id;
+        s.edit_supports(&[EditOp::Remove { id: other }]).unwrap();
+        state.lock().unwrap().set = s.supports.clone();
+        s.remember_orsa(&mut live);
+        assert_eq!(s.sync_from_orsa(&mut live), None);
+        assert!(s.supports.as_ref().unwrap().get(other).is_none());
+
+        // Menüband: alle Stützen gelöscht
+        state.lock().unwrap().set = None;
+        let note = s.sync_from_orsa(&mut live).unwrap();
+        assert!(note.contains("keine"), "{note}");
+        assert!(s.supports.is_none() && s.support_risks().is_err());
+        assert_eq!(s.sync_from_orsa(&mut live), None);
+
+        // übernommene Lage (90° um X): Stützen im gedrehten Rahmen, Modell bleibt geladen
+        s.analyze(Some([90.0, 0.0, 0.0]), None, None).unwrap();
+        let (mut turned, _) = supportgen::generate(&exported, [90.0, 0.0, 0.0], &Default::default(), &Cosmetic::default());
+        turned.rotation_deg = [0.0; 3];
+        *state.lock().unwrap() = FakeOrsa { set: Some(turned.clone()), rotation: [90.0, 0.0, 0.0] };
+        let note = s.sync_from_orsa(&mut live).unwrap();
+        assert!(!note.contains("geladen"), "{note}");
+        assert_eq!(s.rotation, [90.0, 0.0, 0.0]);
+        let set = s.supports.as_ref().unwrap();
+        assert_eq!((set.rotation_deg, &set.supports), ([90.0, 0.0, 0.0], &turned.supports));
+        assert!(s.support_report.as_ref().unwrap().unsupported_islands.is_empty());
+
+        // Nutzer dreht das Modell in ORSA anders: Modell neu laden (Lage wie in ORSA)
+        state.lock().unwrap().rotation = [0.0, 0.0, 0.0];
+        state.lock().unwrap().set = Some(ribbon.clone());
+        let note = s.sync_from_orsa(&mut live).unwrap();
+        assert!(note.contains("geladen"), "{note}");
+        assert_eq!((s.rotation, s.applied_rotation), ([0.0; 3], [0.0; 3]));
+
+        // Vorschau offen bzw. Modell aus Datei: kein Abgleich
+        s.preview = true;
+        state.lock().unwrap().set = None;
+        assert_eq!(s.sync_from_orsa(&mut live), None);
+        assert!(s.supports.is_some());
+        let mut f = Session::default();
+        f.load_mesh(&stl("cube"), None, None).unwrap();
+        assert_eq!(f.sync_from_orsa(&mut live), None);
+        // ORSA nicht erreichbar: wie bisher
+        let mut none = LiveLink::new(false, 1, None);
+        let mut e = Session::default();
+        assert_eq!(e.sync_from_orsa(&mut none), None);
+        assert!(e.mesh.is_none());
     }
 
     #[test]
