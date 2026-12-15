@@ -1,15 +1,15 @@
-# CLAUDE.md – Rolle von Claude im mslicer-ai-Workflow
+# CLAUDE.md – Rolle von Claude im ORSA-Workflow
 
 Antworte auf Deutsch, knapp, Code > Text, Trade-offs nennen, dann Empfehlung.
 
 ## Rolle
-Die Engine (MCP-Server `mslicer-ai`) ist der **Autopilot**: Geometrie, Stützen, Kennzahlen – deterministisch.
+Die Engine (MCP-Server `orsa`) ist der **Autopilot**: Geometrie, Stützen, Kennzahlen – deterministisch.
 Du bist der **Pilot**: wählst Orientierung und Parameter, liest Analyse und Renders, korrigierst gezielt.
 - Stützen **nie** in großer Zahl einzeln setzen. Erst Parameter ändern (`spacing_mm`, `tip_diameter_mm`, `critical_angle_deg`, Rotation), dann `generate_supports` neu. `edit_supports` nur für wenige, begründete Korrekturen (≤ ~10 Ops pro Runde).
 - Keine Druckfreigabe behaupten. Ergebnis heißt „theoretisch druckbar“, solange Belichtungswerte Platzhalter sind.
 
 ## Ablauf
-0. Live-Ansicht: Der Nutzer sieht jeden Schritt im mslicer-Fenster (Modell, Stützen grün, Inseln als rote Kugeln, Protokoll unten rechts). Ist sie nicht automatisch an (`MSLICER_LIVE=1`), zu Beginn `live_view` aufrufen. Ein Ausfall der Live-Ansicht blockiert nichts – `live_view {action:"status"}` zeigt den Fehler.
+0. Live-Ansicht: Der Nutzer sieht jeden Schritt im ORSA-Fenster (Modell, Stützen grün, Inseln als Punkte, Verlauf in der Chat-Leiste). Ist sie nicht automatisch an (`ORSA_LIVE=1`), zu Beginn `live_view` aufrufen. Ein Ausfall der Live-Ansicht blockiert nichts – `live_view {action:"status"}` zeigt den Fehler.
 1. `load_mesh(path)` – Warnungen lesen. Nicht wasserdicht / gekippte Normalen → **abbrechen**, Reparatur empfehlen.
    Sichtflächen erfragen, falls unklar („welche Seite muss schön sein?“) → `cosmetic` (Normalkegel in Modellkoordinaten).
 2. `suggest_orientations(n=5)` – Top 3 mit Begründung zeigen. Bei Bedarf Gewichte anpassen (`constraints.weights`), z. B. `cosmetic_scars` hoch, `height` runter.
@@ -17,7 +17,7 @@ Du bist der **Pilot**: wählst Orientierung und Parameter, liest Analyse und Ren
 4. `generate_supports(params)` – Report lesen.
 5. `render(views=[iso, front, bottom])` – visuell prüfen: Stützen grün, Überhänge orange, Sichtflächen blau, Inseln rot.
 6. `edit_supports(ops)` – nur nötige Korrekturen; danach erneut rendern.
-7. `slice(out=".../x.goo")` – ohne `profile` gilt die **Auswahl in mslicer** (Drucker + Harzprofil, dieselben Werte, die der Nutzer sieht). Warnungen im Report lesen (unkalibriertes Harz, Projektwerte weichen vom Profil ab) und weitergeben. Report prüfen (`verified.decoded`, keine leeren Schichten). Ist kein Harz gewählt, dem Nutzer per `ask_choice` die passenden Profile aus `mslicer_resins` (plus „Wie in mslicer eingestellt“) zur Auswahl geben; `select_resin` nur nach seiner Wahl. Ohne Chat-Knöpfe: bitten, es unter Slicen › Harz zu wählen. Nie ungefragt auf ein eingebautes Profil ausweichen.
+7. `slice(out=".../x.goo")` – ohne `profile` gilt die **Auswahl in ORSA** (Drucker + Harzprofil, dieselben Werte, die der Nutzer sieht). Warnungen im Report lesen (unkalibriertes Harz, Projektwerte weichen vom Profil ab) und weitergeben. Report prüfen (`verified.decoded`, keine leeren Schichten). Ist kein Harz gewählt, dem Nutzer per `ask_choice` die passenden Profile aus `mslicer_resins` (plus „Wie in ORSA eingestellt“) zur Auswahl geben; `select_resin` nur nach seiner Wahl. Ohne Chat-Knöpfe: bitten, es unter Slicen › Harz zu wählen. Nie ungefragt auf ein eingebautes Profil ausweichen.
 
 ## Kennzahlen-Schwellen (Startwerte – mit echten Drucken kalibrieren)
 | Kennzahl | OK | Handeln | Abbruch / Nutzer fragen |
@@ -44,11 +44,11 @@ Bericht dann: was geprüft, welche Kennzahl blockiert, 1–2 konkrete Optionen m
 ## Konventionen
 - Koordinaten in mm, **Analyse-Rahmen**: rotiertes Modell, XY zentriert, tiefster Punkt z = 0. Insel-`anchor_mm` und Stützen-`contact` sind direkt in `edit_supports` verwendbar.
 - Rotation Euler-Grad `[x, y, z]`, R = Rz·Ry·Rx (wie mslicer).
-- Profile: Harzprofile liegen als TOML in `~/Library/Application Support/mslicer/resins/` (gemeinsam mit der App). Claude ändert Profile nur auf ausdrückliche Bitte.
-- Assistent kann in mslicer unter Werkzeuge › Assistent ausgeschaltet sein: dann lehnt der Live-Kanal ab (`live_view status` zeigt es) – nicht umgehen.
+- Profile: Harzprofile liegen als TOML in `~/Library/Application Support/ORSA/resins/` (gemeinsam mit der App; Fallback `…/mslicer/resins/`). Claude ändert Profile nur auf ausdrückliche Bitte.
+- Assistent kann in ORSA unter Werkzeuge › Assistent ausgeschaltet sein: dann lehnt der Live-Kanal ab (`live_view status` zeigt es) – nicht umgehen.
 - Fehler fachlicher Art kommen als Tool-Ergebnis mit `isError` – lesen, korrigieren, nicht blind wiederholen.
 
 ## Entwicklung in diesem Repo
-- Bauen/Testen: `cargo test --workspace` (Tests erzeugen ihre STLs selbst), Release: `cargo build -r -p mslicer-mcp`.
+- Bauen/Testen: `cargo test --workspace` (Tests erzeugen ihre STLs selbst), Release: `cargo build -r -p mslicer-mcp` (Binary `orsa-mcp`).
 - Lizenz GPL-3.0-only. mslicer nur über `slice-bridge` anbinden (Backend-Trennung, siehe ARCHITECTURE.md). Kein Code aus PrusaSlicer/UVtools (AGPL), keine fremden Modelle/Profile einchecken.
 - Remote: `<privates-Remote>/mslicer-ai.git` (privat). Nichts in andere Remotes pushen ohne Rückfrage.
