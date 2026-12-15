@@ -49,6 +49,16 @@ impl Level {
             Level::Red => "Kritisch",
         }
     }
+
+    /// Ton einer Kartenzeile im Live-Kanal (`[Bezeichnung, Wert, Ton]`): Rot `"bad"`, Gelb
+    /// `"warn"`, Grün `"ok"` – ORSA färbt Text und Ampelpunkt danach.
+    pub fn tone(self) -> &'static str {
+        match self {
+            Level::Green => "ok",
+            Level::Yellow => "warn",
+            Level::Red => "bad",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -165,6 +175,26 @@ impl Default for RiskThresholds {
     }
 }
 
+impl RiskThresholds {
+    /// Stufe der größten Abzugsfläche (mm²): Gelb ab `peel_area_mm2[0]`, Rot über `[1]`
+    /// (CLAUDE.md: < 1.500 OK, 1.500–3.000 kippen, > 3.000 melden).
+    pub fn peel_level(&self, mm2: f32) -> Level {
+        if mm2 > self.peel_area_mm2[1] {
+            Level::Red
+        } else if mm2 >= self.peel_area_mm2[0] {
+            Level::Yellow
+        } else {
+            Level::Green
+        }
+    }
+
+    /// Stufe eines Saugnapfs nach seiner größten Fläche (mm²): Gelb ab `suction_cup_mm2[0]`,
+    /// Rot ab `[1]`.
+    pub fn suction_level(&self, mm2: f32) -> Level {
+        at_least(mm2, self.suction_cup_mm2)
+    }
+}
+
 /// Eine Risikozone (nur Gelb/Rot; Grün wird nicht aufgeführt).
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RiskZone {
@@ -240,10 +270,17 @@ impl RiskMap {
     /// danach ggf. „Weitere Risiken“ mit der Anzahl. Gemeinsam für die Karte des MCP und die von
     /// ORSA – beide zeigen damit für denselben Stand dieselben Zeilen.
     pub fn summary_de(&self, n: usize) -> Vec<[String; 2]> {
+        self.summary_levels_de(n).into_iter().map(|(_, row)| row).collect()
+    }
+
+    /// Wie [`Self::summary_de`], mit der Stufe jeder Risiko-Zeile (Farbe und Ampelpunkt in den
+    /// Karten); `None` für die Zeile „Weitere Risiken“.
+    pub fn summary_levels_de(&self, n: usize) -> Vec<(Option<Level>, [String; 2])> {
         let shown = self.shown(n);
-        let mut rows: Vec<[String; 2]> = shown.iter().map(|z| z.plain_de().map(str::to_owned)).collect();
+        let mut rows: Vec<(Option<Level>, [String; 2])> =
+            shown.iter().map(|z| (Some(z.level), z.plain_de().map(str::to_owned))).collect();
         if self.zones.len() > shown.len() {
-            rows.push(["Weitere Risiken".to_owned(), thousands_de(self.zones.len() - shown.len())]);
+            rows.push((None, ["Weitere Risiken".to_owned(), thousands_de(self.zones.len() - shown.len())]));
         }
         rows
     }
@@ -647,7 +684,7 @@ fn print_risks(a: &Analysis, b: &Aabb, th: &RiskThresholds, out: &mut Vec<Raw>) 
         r
     };
     for p in &a.suction_cups {
-        let level = at_least(p.max_area_mm2, th.suction_cup_mm2);
+        let level = th.suction_level(p.max_area_mm2);
         if level != Level::Green {
             let fix = if p.becomes_closed { Fix::CadHole } else { Fix::Tilt };
             let mut r = pocket(RiskKind::SuctionCup, level, p.max_area_mm2, th.suction_cup_mm2, p, fix);
@@ -666,13 +703,7 @@ fn print_risks(a: &Analysis, b: &Aabb, th: &RiskThresholds, out: &mut Vec<Raw>) 
         }
     }
     let peel = a.cross_section.max_peel_area_mm2;
-    let level = if peel > th.peel_area_mm2[1] {
-        Level::Red
-    } else if peel >= th.peel_area_mm2[0] {
-        Level::Yellow
-    } else {
-        Level::Green
-    };
+    let level = th.peel_level(peel);
     if level != Level::Green {
         let at = [0.5 * (b.min[0] + b.max[0]), 0.5 * (b.min[1] + b.max[1]), a.cross_section.max_peel_z_mm];
         out.push(Raw::new(RiskKind::PeelArea, level, peel, th.peel_area_mm2, at, vec![], Fix::Tilt));
@@ -1293,6 +1324,31 @@ mod tests {
         assert!((z.value - 2400.0).abs() < 60.0, "{}", z.value);
         assert!(z.text.starts_with("Große Abzugsfläche") && z.value_text.contains("mm² in"), "{z:?}");
         assert!(map.summary_de(1).iter().any(|r| r[0] == FLAT_UNDERSIDE_DE), "{:?}", map.summary_de(1));
+    }
+
+    /// T11a: Abzugsfläche über 3.000 mm² ist Rot (wie `tray.stl` flach, 10.499 mm²) – in der
+    /// Zone, in der Gesamtstufe (Tag „Kritisch“) und in der Zeile der Halt-Karte; die
+    /// Stufenlogik folgt CLAUDE.md (≥ 1.500 Gelb, > 3.000 Rot).
+    #[test]
+    fn very_large_peel_area_is_red() {
+        let m = cuboid(V3::zeros(), V3::new(120.0, 90.0, 3.0));
+        let (_, map) = run(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let z = map.zones.iter().find(|z| z.kind == RiskKind::PeelArea).expect("Abzugsfläche");
+        assert!((z.value - 10_800.0).abs() < 300.0, "{}", z.value);
+        assert_eq!(z.level, Level::Red, "{z:?}");
+        assert_eq!((map.level, map.tag().as_str()), (Level::Red, "Kritisch · unkalibriert"));
+        let rows = map.summary_levels_de(3);
+        let row = rows.iter().find(|(_, r)| r[0] == z.text).expect("Zeile Abzugsfläche");
+        assert_eq!(row.0, Some(Level::Red));
+        assert_eq!(rows.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>(), map.summary_de(3));
+        assert_eq!(Level::Red.tone(), "bad");
+
+        let th = RiskThresholds::default();
+        assert_eq!(th.peel_level(10_499.0), Level::Red);
+        assert_eq!(th.peel_level(3000.0), Level::Yellow);
+        assert_eq!(th.peel_level(3000.5), Level::Red);
+        assert_eq!(th.peel_level(1500.0), Level::Yellow);
+        assert_eq!(th.peel_level(1499.0), Level::Green);
     }
 
     /// Die vorhandene Analyse (passende Lage, Standardraster) ergibt dieselbe Karte wie

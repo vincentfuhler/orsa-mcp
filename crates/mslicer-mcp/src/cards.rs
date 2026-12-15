@@ -2,12 +2,14 @@
 //!
 //! Eine Karte gehört zu einem Reiter des Menübands (`model`, `orient`, `supports`) und
 //! ersetzt dort die lokalen Werte der App, solange die Sitzung zum angezeigten Modell passt.
-//! Zeilen sind `[Bezeichnung, Wert]` oder `[Bezeichnung, Wert, "warn" | "ok"]`. Ein Block mit
+//! Zeilen sind `[Bezeichnung, Wert]` oder `[Bezeichnung, Wert, Ton]` mit Ton `"bad"` (Rot),
+//! `"warn"` (Gelb) oder `"ok"` (unbekannt = normal). Risiko-Zeilen tragen als viertes Element
+//! `"dot"`: ORSA zeichnet davor einen Ampelpunkt in der Farbe des Tons. Ein Block mit
 //! `"collapsed": true` erscheint in ORSA als zugeklappter Abschnitt (fehlt das Feld: offen).
 //! Zahlen deutsch: Dezimalkomma, Tausenderpunkt ab 1.000 („10.360 mm²“, „2.179“).
 
 use serde_json::{Value, json};
-use supportgen::risk::RiskKind;
+use supportgen::risk::{Level, RiskKind, RiskThresholds};
 
 use crate::session::Session;
 
@@ -40,6 +42,16 @@ fn row(a: &str, b: impl Into<String>) -> Value {
 
 fn row_tone(a: &str, b: impl Into<String>, warn: bool) -> Value {
     json!([a, b.into(), if warn { "warn" } else { "ok" }])
+}
+
+/// Zeile in der Farbe der Stufe (`Level::tone`), ohne Ampelpunkt.
+fn row_level(a: &str, b: impl Into<String>, level: Level) -> Value {
+    json!([a, b.into(), level.tone()])
+}
+
+/// Risiko-Zeile: Farbe der Stufe und Ampelpunkt davor.
+fn risk_row(a: &str, b: impl Into<String>, level: Level) -> Value {
+    json!([a, b.into(), level.tone(), "dot"])
 }
 
 fn block(head: impl Into<String>, tag: &str, rows: Vec<Value>) -> Value {
@@ -114,10 +126,10 @@ pub fn orient(s: &Session) -> Option<Value> {
                     if a.closed_cavities.is_empty() { "keine".into() } else { n(a.closed_cavities.len()) },
                     !a.closed_cavities.is_empty(),
                 ),
-                row_tone(
+                row_level(
                     "Max. Abzugsfläche",
                     format!("{} mm²", de(a.cross_section.max_peel_area_mm2, 0)),
-                    a.cross_section.max_peel_area_mm2 >= 1500.0,
+                    RiskThresholds::default().peel_level(a.cross_section.max_peel_area_mm2),
                 ),
             ],
         );
@@ -180,9 +192,14 @@ pub fn supports(s: &Session) -> Option<Value> {
         let shown = zones.len();
         kinds_shown = zones.iter().map(|z| z.kind).collect();
         hold_shown = kinds_shown.contains(&RiskKind::Hold);
-        let rows: Vec<Value> = (m.summary_de(3).into_iter().enumerate())
-            .map(|(i, [a, b])| if i < shown { row_tone(&a, b, true) } else { row(&a, b) })
+        // je Risiko-Zeile die Stufe (Rot „bad“, Gelb „warn“) samt Ampelpunkt; „Weitere Risiken“ normal
+        let rows: Vec<Value> = (m.summary_levels_de(3).into_iter())
+            .map(|(level, [a, b])| match level {
+                Some(level) => risk_row(&a, b, level),
+                None => row(&a, b),
+            })
             .collect();
+        debug_assert_eq!(rows.iter().filter(|r| r.get(3).is_some()).count(), shown);
         blocks.push(block("Risiken", &m.tag(), rows));
     }
 
@@ -202,15 +219,15 @@ pub fn supports(s: &Session) -> Option<Value> {
         let th = &m.thresholds;
         if !kinds_shown.contains(&RiskKind::SuctionCup) {
             let suction: f32 = a.suction_cups.iter().map(|p| p.max_area_mm2).fold(0.0, f32::max);
-            details.push(row_tone(
+            details.push(row_level(
                 "Saugnäpfe",
                 if a.suction_cups.is_empty() { "keine".into() } else { format!("{} mm²", de(suction, 0)) },
-                suction >= th.suction_cup_mm2[0],
+                th.suction_level(suction),
             ));
         }
         if !kinds_shown.contains(&RiskKind::PeelArea) {
             let peel = a.cross_section.max_peel_area_mm2;
-            details.push(row_tone("Max. Abzugsfläche", format!("{} mm²", de(peel, 0)), peel >= th.peel_area_mm2[0]));
+            details.push(row_level("Max. Abzugsfläche", format!("{} mm²", de(peel, 0)), th.peel_level(peel)));
         }
     }
     details.extend(r.warnings.iter().filter_map(|w| plain_warning(w)).map(|w| row_tone(&w, "", true)));
@@ -298,7 +315,7 @@ mod tests {
         assert_eq!(b["tag"], "Kritisch · unkalibriert");
         let rows = b["rows"].as_array().unwrap();
         assert_eq!(rows[0][0], supportgen::risk::SUCTION_CUP_DE);
-        assert_eq!(rows[0][2], "warn");
+        assert_eq!((rows[0][2].as_str(), rows[0][3].as_str()), (Some("bad"), Some("dot")));
         let texts: Vec<[String; 2]> = rows.iter().map(|r| [r[0].as_str().unwrap().into(), r[1].as_str().unwrap().into()]).collect();
         assert_eq!(texts, engine.summary_de(3));
         let details = c["blocks"][2].to_string();
@@ -311,6 +328,30 @@ mod tests {
         assert_eq!(c["blocks"][1]["tag"], "Keine Risiken erkannt · unkalibriert");
         assert!(c["blocks"][1]["rows"].as_array().unwrap().is_empty());
         assert!(c["blocks"][2].to_string().contains("\"Saugnäpfe\",\"keine\""), "{}", c["blocks"][2]);
+    }
+
+    /// T11a: große flache Platte (wie `tray.stl` flach, > 3.000 mm² Abzugsfläche) → Zeile
+    /// „Große Abzugsfläche“ Rot (`"bad"`) mit Ampelpunkt, Tag „Kritisch“; jede Risiko-Zeile
+    /// trägt die Stufe ihrer Zone, „Weitere Risiken“ keinen Punkt.
+    #[test]
+    fn supports_card_marks_red_peel_area() {
+        let m = meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::new(120.0, 90.0, 3.0));
+        let (set, rep) = supportgen::generate(&m, [0.0; 3], &Default::default(), &Default::default());
+        let s = crate::session::tests::with_supports(m, set, rep);
+        let map = s.risks.clone().unwrap();
+        let c = supports(&s).unwrap();
+        let b = &c["blocks"][1];
+        assert_eq!(b["tag"], "Kritisch · unkalibriert");
+        let rows = b["rows"].as_array().unwrap();
+        let peel = rows.iter().find(|r| r[0].as_str().unwrap().starts_with("Große Abzugsfläche")).expect("Abzugsfläche");
+        assert_eq!((peel[2].as_str(), peel[3].as_str()), (Some("bad"), Some("dot")), "{peel:?}");
+        for (r, (level, text)) in rows.iter().zip(map.summary_levels_de(3)) {
+            assert_eq!(r[0], text[0].as_str());
+            match level {
+                Some(l) => assert_eq!((r[2].as_str(), r[3].as_str()), (Some(l.tone()), Some("dot")), "{r:?}"),
+                None => assert!(r.get(2).is_none(), "{r:?}"),
+            }
+        }
     }
 
     /// Große flache Unterseite: Hinweis der Engine als erste Risiko-Zeile (gleicher Text wie in
