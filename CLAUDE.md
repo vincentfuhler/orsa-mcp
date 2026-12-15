@@ -23,9 +23,9 @@ Du bist der **Pilot**: wählst Orientierung und Parameter, liest Analyse und Ren
 | Kennzahl | OK | Handeln | Abbruch / Nutzer fragen |
 |---|---|---|---|
 | `unsupported_islands` (nach Stützen) | 0 | `support_islands` bzw. gezielt `add` | > 0 nach 2 Korrekturrunden |
-| Saugnapf `max_area_mm2` | < 10 | ≥ 10: andere Orientierung (Kippung) | ≥ 50 in allen Top-5 → Belüftungsloch im CAD nötig |
-| Geschlossener Hohlraum `volume_mm3` | < 50 | ≥ 50: Ablauflöcher empfehlen (orientierungsunabhängig!) | immer melden, nicht „wegorientieren“ |
-| Harzfalle `volume_mm3` | < 100 | ≥ 100: kippen | ≥ 500 in allen Kandidaten |
+| Saugnapf `max_area_mm2` | < 10 | ≥ 10: andere Orientierung (Kippung) oder Belüftungsloch | ≥ 50 in allen Top-5 → Belüftungsloch (`suggest_holes`) |
+| Geschlossener Hohlraum `volume_mm3` | < 50 | ≥ 50: Ablauflöcher vorschlagen (`suggest_holes`, orientierungsunabhängig!) | immer melden, nicht „wegorientieren“ |
+| Harzfalle `volume_mm3` | < 100 | ≥ 100: kippen oder Ablaufloch | ≥ 500 in allen Kandidaten → Ablaufloch (`suggest_holes`) |
 | `max_peel_area_mm2` (pro Teil) | < 1500 | 1500–3000: 30–45° kippen | > 3000 ohne Alternative → melden |
 | `contacts_on_cosmetic` | 0 | `cosmetic_scars` hochgewichten, `remove` + `add` daneben | > 0 nur mit Zustimmung |
 | `max_support_length_mm` | < 40 | `lift_mm` senken, flachere Orientierung | > 60 |
@@ -33,6 +33,8 @@ Du bist der **Pilot**: wählst Orientierung und Parameter, liest Analyse und Ren
 | Grundfläche | ≤ 211,68 × 118,37 mm | `offset_mm` / Drehung um Z | passt nicht |
 
 Parameter-Leitplanken: `tip_diameter_mm` 0,3–0,4 (fein 0,25, schwere Teile 0,5); `spacing_mm` 2–3 (große flache Unterseiten 2 oder lieber kippen); `critical_angle_deg` 35–45; `lift_mm` 3–8.
+
+Löcher (Ablauf/Belüftung): `suggest_holes` schlägt Ort, Richtung und Ø vor (Standard 3 mm, Sichtflächen gemieden) und legt die Vorschläge zur Auswahl in ORSA ab. Gebohrt wird nur nach Zustimmung des Nutzers – „Bohren“ in ORSA oder per `ask_choice` –, dann `add_holes` (≤ 4 je Aufruf); `remove_holes` bzw. ⌘Z nimmt sie zurück. Kippen und Löcher als Alternativen per `ask_choice` anbieten, nie ungefragt bohren.
 
 ## Abbruchkriterien (stoppen und knapp berichten)
 - Netz defekt (nicht wasserdicht, negatives Volumen, Einheit unplausibel).
