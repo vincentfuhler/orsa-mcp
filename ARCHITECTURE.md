@@ -25,6 +25,7 @@ STL ─► meshkit ─► orient ──(Rotation)──► analyze ─► suppor
 | `analyze` | eigener Schicht-Rasterisierer (Nonzero-Winding), Inseln, Überhänge, Saugnäpfe, Harzfallen, geschlossene Hohlräume, Querschnitt/Abzugsfläche, Sichtflächen-Narben | nein |
 | `orient` | Kandidaten (Fibonacci-Kugel + große Flächen + 30/45°-Kippungen), 2-stufiges Scoring | nein |
 | `supportgen` | Punktstützen v0 + Raft, Insel-Verifikation, Edit-Operationen | nein |
+| `holes` | Ablauf-/Belüftungslöcher: Vorschläge je Mulde (BVH-Strahlen, Sichtflächen meiden), Bohren per Mesh-Boolean (`manifold3d` → Manifold C++, statisch gelinkt) | nein |
 | `render` | Software-Rasterizer → PNG mit Overlays | nein |
 | `profile` | Drucker-/Belichtungsprofile (TOML, Pflichtfeld `source`, Pixelgröße berechnet) | nein |
 | `slice-bridge` | **einzige** mslicer-Anbindung: Szene → `SliceConfig` → `Slicer::slice_raster` → `export_raster` → .goo, Rücklesen mit `goo_format` | **ja** |
@@ -83,13 +84,13 @@ Quellen/Abgrenzung: eigene Herleitung. Für spätere Baumstützen: Vaněček et 
 Das ganze Repo steht unter **GPL-3.0-only** (`LICENSE`), passend zu mslicer (`msla_format` explizit GPL-3.0-only).
 - Folge: Upstream-Code aus mslicer darf überall einfließen; die Kern-Crates sind nicht in geschlossener Software nutzbar.
 - Die technische Trennung (nur `slice-bridge` linkt mslicer) bleibt trotzdem bestehen – sie hält die Analyse unabhängig vom Druck-Backend.
-- Abhängigkeiten (rmcp Apache-2.0, nalgebra Apache-2.0, image/serde/rayon/tokio/schemars/toml/base64 MIT bzw. MIT/Apache) sind GPLv3-kompatibel.
+- Abhängigkeiten (rmcp Apache-2.0, nalgebra Apache-2.0, image/serde/rayon/tokio/schemars/toml/base64 MIT bzw. MIT/Apache) sind GPLv3-kompatibel. `holes` nutzt `manifold3d` 0.5.1 (Apache-2.0) mit `manifold3d-sys` 4.0.1 (Apache-2.0 AND MIT AND Apache-2.0 WITH LLVM-exception), das Manifold v4.0.0 (Apache-2.0) beim ersten Build per git + CMake aus den Quellen baut (Netz nötig, C++-Toolchain) und statisch linkt.
 - Weiterhin tabu: Code/Profile aus PrusaSlicer und UVtools (AGPL) sowie fremde Modelle mit unklarer Lizenz.
 
 ## Roadmap
 1. Baumstützen + Querstreben (lange Stützen > 40 mm), Stützendurchmesser nach Last (Querschnitt darüber).
 2. Kantenstützen (Überhangkanten, „lowest points“ unterhalb Rasterweite) – heute nur über Inselverifikation.
-3. Ablauf-/Belüftungslöcher als Edit-Op (Mesh-Boolean nötig).
+3. ~~Ablauf-/Belüftungslöcher~~ erledigt (`holes`, MCP `suggest_holes`/`add_holes`/`remove_holes`, ORSA `set_holes`); manuelles Setzen/Verschieben folgt mit dem Bedienkonzept.
 4. Hohlräume erzeugen (Hollowing) mit Wandstärke.
 5. Mehrere Teile / Plattform-Layout.
 6. Abzugskraft-Modell mit Kippwanne kalibrieren (Testdrucke, Kraft-/Fehlerprotokoll).

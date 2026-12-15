@@ -190,68 +190,13 @@ pub fn analyze_oriented(m: &Mesh, rot_deg: [f32; 3], p: &AnalysisParams, cos_mas
     islands_out.items.truncate(p.max_list);
 
     // Leerräume
-    let bu = void_pass(&grid, true, !p.on_plate, true);
-    let td = void_pass(&grid, false, true, !p.on_plate);
-    let mut bu_uf = bu.uf;
     let px_area = grid.px_area();
-    let vox_vol = px_area * layer;
-    let min_area_px = (0.5 / px_area).ceil() as u32;
-
-    // geschlossene Hohlräume (bottom-up, nach Abschluss nicht belüftet)
-    let mut closed: BTreeMap<u32, Acc> = BTreeMap::new();
-    for k in 0..grid.layers.len() {
-        for (c, &node) in bu.nodes_per_layer[k].iter().enumerate() {
-            let r = bu_uf.find(node);
-            if !bu_uf.vented[r as usize] {
-                let a = bu.labels_area[k][c];
-                let s = bu.labels_sum[k][c];
-                closed.entry(r).or_default().add(k, a, [s[0] / a as f64, s[1] / a as f64]);
-            }
-        }
-    }
-    let is_closed = |uf: &mut components::UnionFind, k: usize, c: u32| {
-        let r = uf.find(bu.nodes_per_layer[k][c as usize]);
-        !uf.vented[r as usize]
-    };
-
-    let mut cups: BTreeMap<u32, Acc> = BTreeMap::new();
-    let mut pocket_area_layer = vec![0u32; grid.layers.len()];
-    for e in &bu.events {
-        let r = bu_uf.find(e.node);
-        cups.entry(r).or_default().add(e.layer, e.area_px, e.centroid_px);
-        pocket_area_layer[e.layer] += e.area_px;
-    }
-    let mut td_uf = td.uf;
-    let mut traps: BTreeMap<u32, Acc> = BTreeMap::new();
-    for e in &td.events {
-        if is_closed(&mut bu_uf, e.layer, e.label) {
-            continue;
-        }
-        let r = td_uf.find(e.node);
-        traps.entry(r).or_default().add(e.layer, e.area_px, e.centroid_px);
-    }
-
-    let to_pockets = |map: BTreeMap<u32, Acc>, closed_flag: &dyn Fn(u32) -> bool| -> Vec<Pocket> {
-        let mut v: Vec<Pocket> = map
-            .into_iter()
-            .filter(|(_, a)| a.max_area >= min_area_px)
-            .map(|(r, a)| Pocket {
-                z_from_mm: grid.z_bottom(a.k0),
-                z_to_mm: grid.z_bottom(a.k1 + 1),
-                max_area_mm2: a.max_area as f32 * px_area,
-                volume_mm3: a.vol as f32 * vox_vol,
-                centroid_mm: grid.center(a.cent[0] as f32, a.cent[1] as f32),
-                becomes_closed: closed_flag(r),
-            })
-            .collect();
-        v.sort_by(|a, b| b.volume_mm3.total_cmp(&a.volume_mm3));
-        v.truncate(p.max_list);
-        v
-    };
-    let closed_roots: Vec<u32> = closed.keys().copied().collect();
-    let suction_cups = to_pockets(cups, &|r| closed_roots.contains(&r));
-    let resin_traps = to_pockets(traps, &|_| false);
-    let closed_cavities = to_pockets(closed, &|_| true);
+    let voids = pocket_sets(&grid, p.on_plate, p.max_list);
+    let pocket_area_layer = voids.pocket_area_layer;
+    let only = |v: Vec<(Pocket, Acc)>| v.into_iter().map(|(p, _)| p).collect::<Vec<_>>();
+    let suction_cups = only(voids.suction_cups);
+    let resin_traps = only(voids.resin_traps);
+    let closed_cavities = only(voids.closed_cavities);
 
     // Querschnitt
     let areas: Vec<f32> = grid
@@ -319,6 +264,87 @@ pub fn peel_areas(g: &Grid, on_plate: bool) -> Vec<f32> {
         .collect()
 }
 
+/// Saugnäpfe, Harzfallen und geschlossene Hohlräume eines Rasters (je Mulde Kennzahlen wie in
+/// [`Analysis`] samt Sammler mit den Leerraum-Komponenten ihrer untersten und obersten Schicht).
+struct PocketSets {
+    suction_cups: Vec<(Pocket, Acc)>,
+    resin_traps: Vec<(Pocket, Acc)>,
+    closed_cavities: Vec<(Pocket, Acc)>,
+    /// Abgeschlossene Saugnapf-Fläche je Schicht (Pixel), für die Abzugsfläche
+    pocket_area_layer: Vec<u32>,
+}
+
+fn pocket_sets(grid: &Grid, on_plate: bool, max_list: usize) -> PocketSets {
+    let bu = void_pass(grid, true, !on_plate, true);
+    let td = void_pass(grid, false, true, !on_plate);
+    let mut bu_uf = bu.uf;
+    let px_area = grid.px_area();
+    let vox_vol = px_area * grid.layer;
+    let min_area_px = (0.5 / px_area).ceil() as u32;
+
+    // geschlossene Hohlräume (bottom-up, nach Abschluss nicht belüftet)
+    let mut closed: BTreeMap<u32, Acc> = BTreeMap::new();
+    for k in 0..grid.layers.len() {
+        for (c, &node) in bu.nodes_per_layer[k].iter().enumerate() {
+            let r = bu_uf.find(node);
+            if !bu_uf.vented[r as usize] {
+                let a = bu.labels_area[k][c];
+                let s = bu.labels_sum[k][c];
+                closed.entry(r).or_default().add(k, a, [s[0] / a as f64, s[1] / a as f64], c as u32);
+            }
+        }
+    }
+    let is_closed = |uf: &mut components::UnionFind, k: usize, c: u32| {
+        let r = uf.find(bu.nodes_per_layer[k][c as usize]);
+        !uf.vented[r as usize]
+    };
+
+    let mut cups: BTreeMap<u32, Acc> = BTreeMap::new();
+    let mut pocket_area_layer = vec![0u32; grid.layers.len()];
+    for e in &bu.events {
+        let r = bu_uf.find(e.node);
+        cups.entry(r).or_default().add(e.layer, e.area_px, e.centroid_px, e.label);
+        pocket_area_layer[e.layer] += e.area_px;
+    }
+    let mut td_uf = td.uf;
+    let mut traps: BTreeMap<u32, Acc> = BTreeMap::new();
+    for e in &td.events {
+        if is_closed(&mut bu_uf, e.layer, e.label) {
+            continue;
+        }
+        let r = td_uf.find(e.node);
+        traps.entry(r).or_default().add(e.layer, e.area_px, e.centroid_px, e.label);
+    }
+
+    let to_pockets = |map: BTreeMap<u32, Acc>, closed_flag: &dyn Fn(u32) -> bool| -> Vec<(Pocket, Acc)> {
+        let mut v: Vec<(Pocket, Acc)> = map
+            .into_iter()
+            .filter(|(_, a)| a.max_area >= min_area_px)
+            .map(|(r, a)| {
+                let p = Pocket {
+                    z_from_mm: grid.z_bottom(a.k0),
+                    z_to_mm: grid.z_bottom(a.k1 + 1),
+                    max_area_mm2: a.max_area as f32 * px_area,
+                    volume_mm3: a.vol as f32 * vox_vol,
+                    centroid_mm: grid.center(a.cent[0] as f32, a.cent[1] as f32),
+                    becomes_closed: closed_flag(r),
+                };
+                (p, a)
+            })
+            .collect();
+        v.sort_by(|a, b| b.0.volume_mm3.total_cmp(&a.0.volume_mm3));
+        v.truncate(max_list);
+        v
+    };
+    let closed_roots: Vec<u32> = closed.keys().copied().collect();
+    PocketSets {
+        suction_cups: to_pockets(cups, &|r| closed_roots.contains(&r)),
+        resin_traps: to_pockets(traps, &|_| false),
+        closed_cavities: to_pockets(closed, &|_| true),
+        pocket_area_layer,
+    }
+}
+
 #[derive(Default)]
 struct Acc {
     k0: usize,
@@ -327,23 +353,114 @@ struct Acc {
     vol: u64,
     cent: [f64; 2],
     init: bool,
+    /// Leerraum-Komponenten (Label je Schicht, wie [`label`] mit Wert 0) der untersten bzw.
+    /// obersten Schicht
+    lo: Vec<u32>,
+    hi: Vec<u32>,
 }
 
 impl Acc {
-    fn add(&mut self, k: usize, area: u32, cent: [f64; 2]) {
+    fn add(&mut self, k: usize, area: u32, cent: [f64; 2], label: u32) {
         if !self.init {
             self.k0 = k;
             self.k1 = k;
             self.init = true;
         }
-        self.k0 = self.k0.min(k);
-        self.k1 = self.k1.max(k);
+        if k < self.k0 {
+            self.k0 = k;
+            self.lo.clear();
+        }
+        if k == self.k0 {
+            self.lo.push(label);
+        }
+        if k > self.k1 {
+            self.k1 = k;
+            self.hi.clear();
+        }
+        if k == self.k1 {
+            self.hi.push(label);
+        }
         self.vol += area as u64;
         if area > self.max_area {
             self.max_area = area;
             self.cent = cent;
         }
     }
+}
+
+/// Art einer Mulde (wie die Listen in [`Analysis`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PocketKind {
+    SuctionCup,
+    ResinTrap,
+    ClosedCavity,
+}
+
+/// Mulde mit Orten zum Bohren (Analyse-Rahmen, mm): Leerraum-Punkte ihrer plattennächsten
+/// (`bottom`) und plattenfernsten Schicht (`top`, in Drucklage hängend die tiefste Stelle).
+/// Der erste Punkt liegt jeweils der Mitte der Schicht am nächsten, die übrigen verteilt.
+#[derive(Clone, Debug)]
+pub struct PocketSite {
+    pub kind: PocketKind,
+    /// Index in der zugehörigen Liste von [`Analysis`] (gleiche Reihenfolge)
+    pub index: usize,
+    pub pocket: Pocket,
+    pub bottom: Vec<[f32; 3]>,
+    pub top: Vec<[f32; 3]>,
+}
+
+/// Mulden eines Modells im Analyse-Rahmen (`m` wie [`analyze_oriented`]) mit Orten zum Bohren –
+/// gleiches Raster und gleiche Listen wie [`analyze_oriented`] mit `p`.
+pub fn pocket_sites(m: &Mesh, p: &AnalysisParams) -> Vec<PocketSite> {
+    let (voxel, layer) = grid_steps(m.bounds().size(), p);
+    let grid = rasterize(m, voxel, layer, 2);
+    let sets = pocket_sets(&grid, p.on_plate, p.max_list);
+    let mut out = Vec::new();
+    let lists = [
+        (PocketKind::SuctionCup, sets.suction_cups),
+        (PocketKind::ResinTrap, sets.resin_traps),
+        (PocketKind::ClosedCavity, sets.closed_cavities),
+    ];
+    for (kind, list) in lists {
+        for (index, (pocket, acc)) in list.into_iter().enumerate() {
+            let bottom = site_points(&grid, acc.k0, &acc.lo);
+            let top = site_points(&grid, acc.k1, &acc.hi);
+            out.push(PocketSite { kind, index, pocket, bottom, top });
+        }
+    }
+    out
+}
+
+/// Bis zu 8 Leerraum-Punkte der Komponenten `labels` in Schicht `k` (Pixelmitte, Schichtmitte):
+/// zuerst der dem Schwerpunkt nächste, dann jeweils der von allen bisherigen entfernteste.
+fn site_points(g: &Grid, k: usize, labels: &[u32]) -> Vec<[f32; 3]> {
+    let lab = label(&g.layers[k], g.w, g.h, 0, false);
+    let pix: Vec<(f32, f32)> = (0..g.w * g.h)
+        .filter(|&i| lab.label[i] != u32::MAX && labels.contains(&lab.label[i]))
+        .map(|i| ((i % g.w) as f32, (i / g.w) as f32))
+        .collect();
+    if pix.is_empty() {
+        return Vec::new();
+    }
+    let n = pix.len() as f32;
+    let (cx, cy) = pix.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0 / n, a.1 + p.1 / n));
+    let d2 = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2);
+    let first = pix.iter().copied().min_by(|a, b| d2(*a, (cx, cy)).total_cmp(&d2(*b, (cx, cy)))).unwrap();
+    let mut chosen = vec![first];
+    let mut dist: Vec<f32> = pix.iter().map(|p| d2(*p, first)).collect();
+    while chosen.len() < 8 {
+        let (i, &d) = dist.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        if d < 4.0 {
+            break; // höchstens 2 Pixel weiter: nichts Neues
+        }
+        chosen.push(pix[i]);
+        for (j, p) in pix.iter().enumerate() {
+            dist[j] = dist[j].min(d2(*p, pix[i]));
+        }
+    }
+    let z = (k as f32 + 0.5) * g.layer;
+    chosen.into_iter().map(|(x, y)| { let c = g.center(x, y); [c[0], c[1], z] }).collect()
 }
 
 /// Maske der Flächen, die Stützen brauchen (nach unten zeigend, flacher als `critical`).

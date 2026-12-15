@@ -24,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 slice-bridge.workspace = true
 supportgen.workspace = true
+holes.workspace = true
 base64 = "0.22"
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std"] }

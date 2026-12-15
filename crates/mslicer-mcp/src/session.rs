@@ -14,6 +14,9 @@ use supportgen::{EditOp, RiskMap, RiskThresholds, SupportParams, SupportReport, 
 
 use crate::live::{LiveLink, LiveScene, SceneObject};
 
+mod hole_ops;
+pub use hole_ops::{HoleChange, HoleInput};
+
 pub const BUILTIN_PROFILES: &[(&str, &str)] =
     &[("elegoo-saturn-4-ultra-16k", include_str!("../../../profiles/elegoo-saturn-4-ultra-16k.toml"))];
 
@@ -50,6 +53,16 @@ pub struct Session {
     /// Stand der Stützen in ORSA beim letzten Abgleich ([`Self::sync_from_orsa`]): weicht ORSA
     /// davon ab, hat der Nutzer dort geändert (Menüband) – dann gilt der Stand aus ORSA.
     orsa_mark: Option<OrsaMark>,
+    /// Löcher am Modell (Modellrahmen, siehe `holes::Hole`); `mesh` ist das gebohrte Netz.
+    pub holes: Vec<holes::Hole>,
+    /// Ungebohrtes Netz (nur für Modelle aus einer Datei; bei Modellen aus ORSA bohrt ORSA)
+    original: Option<Mesh>,
+    /// Je Dreieck von `mesh` sein Dreieck in `original` (`holes::NEW_FACE`: Lochwand)
+    face_origin: Option<Vec<u32>>,
+    /// Kennung der Löcher in ORSA beim letzten Laden (`holes_hash` aus `export_model`)
+    orsa_holes: Option<String>,
+    /// Letzte Lochvorschläge (Analyse-Rahmen) samt Rotation – `add_holes` per Index
+    pub hole_suggestions: Option<([f32; 3], Vec<holes::HoleSuggestion>)>,
 }
 
 /// Kennung des Stützen-Stands in ORSA (Antwort von `supports`).
@@ -185,6 +198,9 @@ impl Session {
         let name = export["name"].as_str().unwrap_or("Modell").to_owned();
         let id = export["id"].as_u64().and_then(|i| u32::try_from(i).ok());
         self.mslicer = Some(MslicerModel { id, name, face_map });
+        // Löcher (Rahmen von export_model = Modellrahmen der Sitzung); das Netz ist schon gebohrt
+        self.holes = serde_json::from_value(export["holes"].clone()).unwrap_or_default();
+        self.orsa_holes = Some(export["holes_hash"].as_str().map(str::to_owned).unwrap_or_else(|| holes::holes_hash(&self.holes)));
         let regions: Vec<Vec<u32>> = serde_json::from_value(export["visible_faces"].clone()).unwrap_or_default();
         if !regions.is_empty() {
             let n = self.set_picked(&regions);
@@ -648,14 +664,35 @@ impl Session {
         }
         let v = live.request(cmd).ok()?;
         let model_id = v["model_id"].as_u64().and_then(|i| u32::try_from(i).ok())?;
-        let mark = OrsaMark::from_reply(&v)?;
-        let same_model = linked == Some(model_id)
+        let mut mark = OrsaMark::from_reply(&v)?;
+        let mut same_model = linked == Some(model_id)
             && self.mesh.is_some()
             && self.mslicer.as_ref().is_some_and(|m| v["triangles"].as_u64() == Some(m.face_map.len() as u64))
             && mark.rotation.is_some_and(|r| same_rotation(r, self.applied_rotation));
+        // Löcher in ORSA geändert (⌘Z, Menü, Projekt geladen): Modell so neu laden, wie ORSA es
+        // jetzt hat (gebohrtes Netz, Lage seit dem Export eingerechnet → Drehung 0)
+        let mut hole_note = None;
+        if linked == Some(model_id)
+            && self.mesh.is_some()
+            && let Some(hash) = v["holes_hash"].as_str()
+            && self.orsa_holes.as_deref() != Some(hash)
+        {
+            let export = live.request(serde_json::json!({"cmd": "export_model", "id": model_id})).ok()?;
+            if export["id"].as_u64() != Some(model_id as u64) {
+                return None;
+            }
+            let cosmetic = self.cosmetic.clone();
+            self.load_from_mslicer(&export, Some(cosmetic)).ok()?;
+            hole_note = Some(format!(
+                "Löcher in ORSA geändert (jetzt {}) – Modell neu geladen, Lage gilt als Ausgangslage [0, 0, 0]",
+                self.holes.len()
+            ));
+            mark.rotation = Some([0.0; 3]);
+            same_model = true;
+        }
         let previous = self.orsa_mark.clone();
         if previous.as_ref().is_some_and(|p| p.same(&mark)) {
-            return None; // ORSA unverändert: der Stand der Sitzung ist der neuere
+            return hole_note; // ORSA unverändert: der Stand der Sitzung ist der neuere
         }
         let raw = &v["support_set"];
         if raw.is_null() {
@@ -671,8 +708,9 @@ impl Session {
             if linked == Some(model_id) {
                 self.orsa_mark = Some(mark);
             }
-            return removed.then(|| "In ORSA gibt es keine passenden Stützen mehr (gelöscht oder Modell gedreht) – \
+            let note = removed.then(|| "In ORSA gibt es keine passenden Stützen mehr (gelöscht oder Modell gedreht) – \
 die Sitzung hat jetzt auch keine".to_owned());
+            return join_notes(hole_note, note);
         }
         if raw["geometry"].as_u64() != Some(supportgen::GEOMETRY_VERSION as u64) {
             return Some("Stützen aus ORSA nicht übernommen: andere Geometrie-Version (ORSA und orsa-mcp gleich aktuell halten)".into());
@@ -707,7 +745,7 @@ die Sitzung hat jetzt auch keine".to_owned());
         if let Some(name) = loaded {
             note.push_str(&format!(" – Modell „{name}“ dazu aus ORSA geladen"));
         }
-        Some(note)
+        join_notes(hole_note, Some(note))
     }
 
     /// Nach einer Szene an ORSA: Stand dort merken (ORSA hat die Stützen der Sitzung übernommen –
@@ -805,6 +843,14 @@ die Sitzung hat jetzt auch keine".to_owned());
     }
 }
 
+/// Zwei Hinweise zu einem verbinden.
+fn join_notes(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Richtung einer Normale in Alltagsbegriffen (Z oben, vorne = −Y wie die Frontansicht).
 pub fn side_label(n: &V3) -> &'static str {
     let a = n.abs();
@@ -845,7 +891,7 @@ pub fn load_profile(name_or_path: &str) -> Result<Profile> {
 pub(crate) mod tests {
     use super::*;
 
-    fn stl(name: &str) -> String {
+    pub(crate) fn stl(name: &str) -> String {
         let dir = std::env::temp_dir().join("mslicer_mcp_session_tests");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(format!("{name}.stl"));

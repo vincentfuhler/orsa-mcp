@@ -18,7 +18,7 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use live::LiveLink;
-use session::{MeshInfo, Overlay, Session};
+use session::{HoleInput, MeshInfo, Overlay, Session};
 use std::sync::{Arc, Mutex};
 use supportgen::{EditOp, SupportParams};
 
@@ -109,8 +109,9 @@ enum ChoiceOption {
     /// Knopftext, z. B. "Ja" oder "Oben"
     Text(String),
     /// Knopf mit Aktion: `select_resin` = Harz-`id` aus `mslicer_resins`; ORSA setzt das Harz
-    /// beim Klick selbst.
-    Detailed { label: String, select_resin: Option<String> },
+    /// beim Klick selbst. `action`: "apply_hole_preview" (ORSA bohrt die Loch-Vorschau) bzw.
+    /// "discard_hole_preview" (verwirft sie).
+    Detailed { label: String, select_resin: Option<String>, action: Option<String> },
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -209,6 +210,49 @@ fn risks_json(m: &supportgen::RiskMap, top: usize) -> Value {
         "min_hold_pct": m.min_hold_pct, "q_min_pct": m.q_min_pct,
         "zones": zones, "thresholds": m.thresholds,
     })
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct AddHolesArgs {
+    /// Indizes aus dem letzten suggest_holes (bevorzugt)
+    suggestions: Option<Vec<usize>>,
+    /// Oder eigene Löcher im Analyse-Rahmen (Felder wie in suggest_holes)
+    holes: Option<Vec<HoleInput>>,
+    /// Vorhandene Stützen danach neu erzeugen (Standard true; ein ⌘Z-Schritt mit den Löchern).
+    /// false: nur Stützen mit Kontakt im Loch verwerfen.
+    regenerate_supports: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct SuggestHolesArgs {
+    /// Vorschläge in ORSA als Vorschau zeigen (Zylinder, Karte mit Vorher/Nachher, „Bohren“ /
+    /// „Verwerfen“). Standard true bei einem Modell aus ORSA; das Netz bleibt unverändert.
+    preview: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct RemoveHolesArgs {
+    /// IDs der Löcher (aus suggest_holes `existing` bzw. add_holes `holes`)
+    ids: Option<Vec<u32>>,
+    /// true: alle Löcher entfernen
+    all: Option<bool>,
+    /// Vorhandene Stützen danach neu erzeugen (Standard true)
+    regenerate_supports: Option<bool>,
+}
+
+/// Statuszeile nach add_holes/remove_holes.
+fn holes_status(c: &session::HoleChange) -> Push {
+    let mut t = format!("{} Loch/Löcher", c.holes.len());
+    if c.removed_supports > 0 {
+        t.push_str(&format!(", {} Stütze(n) im Loch verworfen", c.removed_supports));
+    }
+    t.push_str(&format!(
+        " – Saugnäpfe {}, Harzfallen {}, Hohlräume {}",
+        c.pockets.suction_cups_mm2.len(),
+        c.pockets.resin_traps_mm3.len(),
+        c.pockets.closed_cavities_mm3.len()
+    ));
+    Push::scene(t)
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -391,15 +435,23 @@ fn choice_tip(a: AskChoiceArgs) -> anyhow::Result<Value> {
     anyhow::ensure!((2..=6).contains(&a.options.len()), "2–6 Optionen angeben");
     let mut options = Vec::new();
     for o in a.options {
-        let (label, resin) = match o {
-            ChoiceOption::Text(t) => (t, None),
-            ChoiceOption::Detailed { label, select_resin } => (label, select_resin),
+        let (label, resin, action) = match o {
+            ChoiceOption::Text(t) => (t, None, None),
+            ChoiceOption::Detailed { label, select_resin, action } => (label, select_resin, action),
         };
         let label = label.trim().to_owned();
         anyhow::ensure!(!label.is_empty(), "leere Option");
-        options.push(match resin.filter(|r| !r.trim().is_empty()) {
-            Some(r) => json!({"label": label, "action": {"select_resin": r}}),
-            None => json!(label),
+        let action = action.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty());
+        if let Some(a) = &action {
+            anyhow::ensure!(
+                ["apply_hole_preview", "discard_hole_preview"].contains(&a.as_str()),
+                "unbekannte action „{a}“ (apply_hole_preview, discard_hole_preview)"
+            );
+        }
+        options.push(match (resin.filter(|r| !r.trim().is_empty()), action) {
+            (Some(r), _) => json!({"label": label, "action": {"select_resin": r}}),
+            (None, Some(a)) => json!({"label": label, "action": a}),
+            (None, None) => json!(label),
         });
     }
     let mut text = a.details.unwrap_or_default().trim().to_owned();
@@ -661,6 +713,75 @@ neu generieren, sonst ≤ 10 Ops aus `ops`; Gelb nur nennen. Im ORSA-Menüband e
         )
     }
 
+    #[tool(description = "Ablauf- und Belüftungslöcher für die aktuelle Lage vorschlagen (ändert nichts): je \
+Saugnapf ein Belüftungsloch am Muldenboden, je Harzfalle ein Ablaufloch an der in Drucklage tiefsten Stelle, je \
+geschlossenem Hohlraum zwei (Belüftung nahe der Platte, Ablauf). Ø 2–3 mm, kürzester Weg durch die Wand, \
+Sichtflächen gemieden. Je Vorschlag: at_mm (Öffnung), dir (Bohrrichtung ins Modell), diameter_mm, depth_mm, \
+purpose (drain/vent), zone (Mulde der Analyse, Kennzahl), side, reason. Dazu vorhandene Löcher (`existing`) und \
+Mulden ohne Vorschlag (`notes`), `effects` = Vorher/Nachher je Mulde, wenn alle gebohrt würden (auf einer Kopie \
+gerechnet). Bei einem Modell aus ORSA liegen die Vorschläge danach dort als VORSCHAU (`preview_in_orsa`, Netz \
+unverändert, Knöpfe „Bohren“/„Verwerfen“). Dann den Zug beenden oder per ask_choice fragen mit Optionen \
+{label:\"Bohren\", action:\"apply_hole_preview\"} und {label:\"Verwerfen\", action:\"discard_hole_preview\"} – \
+ORSA bohrt beim Klick selbst. Nie ungefragt add_holes.")]
+    async fn suggest_holes(&self, Parameters(a): Parameters<SuggestHolesArgs>) -> Result<CallToolResult, McpError> {
+        json(
+            self.with_live(
+                "suggest_holes",
+                move |s, live| {
+                    s.sync_from_orsa(live);
+                    s.suggest_holes(live, a.preview)
+                },
+                |_, r| {
+                    let mut t = format!("{} Lochvorschlag/-vorschläge", r.suggestions.len());
+                    if r.preview_in_orsa {
+                        t.push_str(" als Vorschau");
+                    }
+                    Push::status(t)
+                },
+            )
+            .await,
+        )
+    }
+
+    #[tool(description = "Löcher ins Modell bohren (echtes Loch im Netz, Mesh-Boolean): höchstens 4 je Aufruf. \
+NUR nach ausdrücklicher Zustimmung des Nutzers per ask_choice (z. B. „Löcher bohren“ / „Kippen“ / „So lassen“) – \
+nie ungefragt. Hat der Nutzer in ORSA schon „Bohren“ geklickt (Vorschau), nicht erneut aufrufen. Vorhandene Stützen werden \
+standardmäßig neu erzeugt (`regenerate_supports`), im selben ⌘Z-Schritt. Ergebnis `effects`: Vorher/Nachher je Mulde \
+(„Harzfalle behoben – 1 Loch Ø 3 mm“). `suggestions`: Indizes aus dem letzten suggest_holes (gleiche Lage), oder `holes` im Analyse-Rahmen. \
+In ORSA ein ⌘Z-Schritt; das gebohrte Netz gilt für Anzeige, Stützen, Slicen und STL-Export. Stützen mit Kontakt im \
+Loch werden verworfen, Analyse und Risikokarte neu berechnet (Ergebnis: Mulden danach). Bei einem Modell aus ORSA \
+wird es danach neu geladen: die aktuelle Lage gilt dann als [0, 0, 0].")]
+    async fn add_holes(&self, Parameters(a): Parameters<AddHolesArgs>) -> Result<CallToolResult, McpError> {
+        json(
+            self.with_live(
+                "add_holes",
+                move |s, live| {
+                    s.sync_from_orsa(live);
+                    let regenerate = a.regenerate_supports.unwrap_or(true);
+                    s.add_holes(live, a.holes.as_deref().unwrap_or_default(), a.suggestions.as_deref().unwrap_or_default(), regenerate)
+                },
+                |_, c| holes_status(c),
+            )
+            .await,
+        )
+    }
+
+    #[tool(description = "Gebohrte Löcher wieder entfernen (`ids` oder `all: true`); das Netz wird aus dem Original \
+neu abgeleitet. In ORSA ein ⌘Z-Schritt. Danach Analyse und Risikokarte neu.")]
+    async fn remove_holes(&self, Parameters(a): Parameters<RemoveHolesArgs>) -> Result<CallToolResult, McpError> {
+        json(
+            self.with_live(
+                "remove_holes",
+                move |s, live| {
+                    s.sync_from_orsa(live);
+                    s.remove_holes(live, a.ids.as_deref().unwrap_or_default(), a.all.unwrap_or(false), a.regenerate_supports.unwrap_or(true))
+                },
+                |_, c| holes_status(c),
+            )
+            .await,
+        )
+    }
+
     #[tool(description = "PNG-Ansichten mit Overlays rendern (Überhänge orange, Sichtflächen blau, Überhang auf Sichtfläche \
 magenta, Stützen/Raft grün, Inseln rote Punkte, Plattformgitter 5 mm).")]
     async fn render(&self, Parameters(a): Parameters<RenderArgs>) -> Result<CallToolResult, McpError> {
@@ -751,7 +872,7 @@ live im ORSA-Fenster, inkl. Protokoll unten rechts.")]
     router = self.tool_router,
     name = "orsa",
     version = "0.1.0",
-    instructions = "Resin-Slicer-Werkzeuge (ORSA). Ablauf: load_from_mslicer (Modell aus ORSA; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) (in ORSA nur Vorschau; Nutzer uebernimmt, dann apply_orientation) -> generate_supports(preset) -> support_risks (Ampel, Top-Zonen mit ops) -> render (Overlays pruefen) -> edit_supports -> slice. Stuetzen aus dem ORSA-Menueband (erzeugt, gesetzt, geloescht) uebernehmen die Stuetzen-Werkzeuge (support_risks, edit_supports, generate_supports, render, slice, analyze) automatisch, samt Modell. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie ORSA). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
+    instructions = "Resin-Slicer-Werkzeuge (ORSA). Ablauf: load_from_mslicer (Modell aus ORSA; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) (in ORSA nur Vorschau; Nutzer uebernimmt, dann apply_orientation) -> generate_supports(preset) -> support_risks (Ampel, Top-Zonen mit ops; Saugnapf/Harzfalle/Hohlraum: Kippen oder per ask_choice Loecher anbieten -> suggest_holes -> add_holes nur nach Zustimmung) -> render (Overlays pruefen) -> edit_supports -> slice. Stuetzen aus dem ORSA-Menueband (erzeugt, gesetzt, geloescht) uebernehmen die Stuetzen-Werkzeuge (support_risks, edit_supports, generate_supports, render, slice, analyze) automatisch, samt Modell. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie ORSA). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
 )]
 impl ServerHandler for Server {}
 
@@ -811,6 +932,13 @@ mod tests {
 
     #[test]
     fn choice_tip_options() {
+        let holes = choice_tip(args(json!({
+            "question": "Loch bohren?",
+            "options": [{"label": "Bohren", "action": "apply_hole_preview"}, {"label": "Verwerfen", "action": "discard_hole_preview"}],
+        })))
+        .unwrap();
+        assert_eq!(holes["options"][0], json!({"label": "Bohren", "action": "apply_hole_preview"}));
+        assert!(choice_tip(args(json!({"question": "x", "options": [{"label": "a", "action": "rm -rf"}, "b"]}))).is_err());
         let cmd = choice_tip(args(json!({
             "question": "Welches Harz?",
             "options": ["Wie in ORSA eingestellt", {"label": "Elegoo Grau", "select_resin": "elegoo-grau"}, {"label": "Andere"}],

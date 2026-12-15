@@ -91,6 +91,7 @@ fn tools_listed() {
     assert_eq!(
         names,
         [
+            "add_holes",
             "analyze",
             "apply_orientation",
             "ask_choice",
@@ -103,9 +104,11 @@ fn tools_listed() {
             "mslicer_resins",
             "mslicer_visible_faces",
             "pick_visible_faces",
+            "remove_holes",
             "render",
             "select_resin",
             "slice",
+            "suggest_holes",
             "suggest_orientations",
             "support_risks"
         ]

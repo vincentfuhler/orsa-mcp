@@ -15,6 +15,7 @@ testmodels = { path = "crates/testmodels" }
 analyze = { path = "crates/analyze" }
 orient = { path = "crates/orient" }
 supportgen = { path = "crates/supportgen" }
+holes = { path = "crates/holes" }
 render = { path = "crates/render" }
 profile = { path = "crates/profile" }
 slice-bridge = { path = "crates/slice-bridge" }
