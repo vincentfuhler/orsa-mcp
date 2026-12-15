@@ -850,7 +850,11 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(format!("{name}.stl"));
         let m = testmodels::all().into_iter().find(|(n, _)| *n == name).unwrap().1;
-        meshkit::stl::write_binary(&p, &m).unwrap();
+        // erst unter eigenem Namen schreiben, dann umbenennen: parallele Tests mit demselben
+        // Modell lesen sonst eine halb geschriebene Datei
+        let tmp = dir.join(format!("{name}.{:?}.tmp", std::thread::current().id()));
+        meshkit::stl::write_binary(&tmp, &m).unwrap();
+        std::fs::rename(&tmp, &p).unwrap();
         p.display().to_string()
     }
 

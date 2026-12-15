@@ -218,8 +218,21 @@ pub struct RiskZone {
     pub at_mm: [f32; 3],
     /// Höhenbereich der Zone.
     pub z_mm: [f32; 2],
+    /// Radius (mm) um `at_mm`, der die ganze Zone umschließt (mindestens 1 mm) – Anker für
+    /// Kamera und Puls bei „Zeigen“. Fehlt in älteren Karten (0).
+    #[serde(default)]
+    pub radius_mm: f32,
+    /// Hülle der Zone `[min, max]` (Analyse-Rahmen, mm): betroffene Stützen (Kontakt bis
+    /// Landung) bzw. Bereich am Modell. Fehlt in älteren Karten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_mm: Option<[[f32; 3]; 2]>,
     /// Betroffene Stützen.
     pub supports: Vec<u32>,
+    /// Betroffene Dreiecke des Modells fürs Overlay – Indizes in `faces` des an [`risks_full`]
+    /// übergebenen Netzes (Drehung ändert die Reihenfolge nicht). Leer bei reinen Stützen-Zonen
+    /// (Schlankheit, lange Stützen, Sichtfläche) und in älteren Karten.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faces: Vec<u32>,
     /// Alltagssprache, z. B. „Lange, dünne Stütze hinten links“.
     pub text: String,
     /// Wert klein dahinter, z. B. „28 mm lang, Ø 0,9 mm“.
@@ -354,8 +367,11 @@ fn risks_impl(model: &Mesh, set: &SupportSet, report: &SupportReport, analysis: 
 
     for h in span_hits(&g, set, th.span_mm[0]) {
         let level = above(h.d, th.span_mm);
+        // Bereich: bis zum nächsten Halt (Abstand `d`) um den weitesten Punkt, ± eine Schicht
+        let e = V3::new(h.d.max(g.voxel), h.d.max(g.voxel), g.layer);
         raw.push(Raw::new(RiskKind::Span, level, h.d, th.span_mm, h.at, vec![], Fix::AddNear { x: h.at[0], y: h.at[1], z: h.at[2] })
-            .ops(vec![add_op(h.at)]));
+            .ops(vec![add_op(h.at)])
+            .area(V3::from(h.at) - e, V3::from(h.at) + e));
     }
     tip_load(&m, set, th, &mut raw);
     slender(set, th, &mut raw);
@@ -373,12 +389,17 @@ fn risks_impl(model: &Mesh, set: &SupportSet, report: &SupportReport, analysis: 
     }
     for i in &report.unsupported_islands {
         let at = [i.anchor_mm[0], i.anchor_mm[1], i.z_mm];
-        let mut r = Raw::new(RiskKind::Island, Level::Red, i.area_mm2, [0.0, 0.0], at, vec![], Fix::AddNear { x: at[0], y: at[1], z: at[2] });
+        // Bereich: Kreis gleicher Fläche um den Anker (+ ein Pixel), zwei Schichten tief
+        let r = (i.area_mm2 / std::f32::consts::PI).sqrt() + g.voxel;
+        let e = V3::new(r, r, 2.0 * g.layer);
+        let mut r = Raw::new(RiskKind::Island, Level::Red, i.area_mm2, [0.0, 0.0], at, vec![], Fix::AddNear { x: at[0], y: at[1], z: at[2] })
+            .area(V3::from(at) - e, V3::from(at) + e);
         r.ops = vec![add_op(at)];
         raw.push(r);
     }
 
     let mut zones: Vec<RiskZone> = merge(raw).into_iter().map(|r| r.finish(&b, set, q_min_pct)).collect();
+    attach_faces(&m, &mut zones);
     zones.sort_by(|a, b| b.level.cmp(&a.level).then(severity(b).total_cmp(&severity(a))).then(a.kind.cmp(&b.kind)));
     for (i, z) in zones.iter_mut().enumerate() {
         z.id = i as u32 + 1;
@@ -400,6 +421,78 @@ fn risks_impl(model: &Mesh, set: &SupportSet, report: &SupportReport, analysis: 
         q_min_pct,
         layers,
         thresholds: th.clone(),
+    }
+}
+
+/// Kleinster Radius einer Zone um ihren Ort (Kamera und Puls brauchen etwas Fläche).
+pub const MIN_RADIUS_MM: f32 = 1.0;
+
+/// Wie [`attach_faces`] eine Zone am Modell aufsucht.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FaceRule {
+    /// Abwärts gewandte Dreiecke, die den Bereich berühren (Überhang, Insel, Fläche je Spitze).
+    Down,
+    /// Dreiecke, die das Höhenband des Bereichs schneiden (Querschnitt: Halt, Abzugsfläche).
+    Band,
+    /// Zur Mitte der Mulde gewandte Dreiecke mit Mitte im Bereich (Saugnapf, Harzfalle, Hohlraum).
+    Inward,
+}
+
+fn face_rule(kind: RiskKind) -> Option<FaceRule> {
+    match kind {
+        RiskKind::Span | RiskKind::TipLoad | RiskKind::Island => Some(FaceRule::Down),
+        RiskKind::Hold | RiskKind::PeelArea => Some(FaceRule::Band),
+        RiskKind::SuctionCup | RiskKind::ClosedVoid | RiskKind::ResinTrap => Some(FaceRule::Inward),
+        // Stützen-Zonen (Overlay färbt die Stützen); flache Unterseite bringt ihre Dreiecke mit
+        RiskKind::Slender | RiskKind::LongSupport | RiskKind::Cosmetic | RiskKind::FlatUnderside => None,
+    }
+}
+
+/// Betroffene Dreiecke des Modells `m` (Analyse-Rahmen) je Zone aus ihrem Bereich – für das
+/// Overlay in ORSA. Dreiecke nach Mitten-Höhe sortiert, je Zone nur das passende Höhenfenster.
+fn attach_faces(m: &Mesh, zones: &mut [RiskZone]) {
+    if !zones.iter().any(|z| z.faces.is_empty() && face_rule(z.kind).is_some()) {
+        return;
+    }
+    struct F {
+        c: V3,
+        n: V3,
+        lo: V3,
+        hi: V3,
+    }
+    let faces: Vec<F> = (0..m.faces.len())
+        .map(|i| {
+            let t = m.tri(i);
+            F { c: (t[0] + t[1] + t[2]) / 3.0, n: m.normal(i), lo: t[0].inf(&t[1]).inf(&t[2]), hi: t[0].sup(&t[1]).sup(&t[2]) }
+        })
+        .collect();
+    let mut order: Vec<u32> = (0..faces.len() as u32).collect();
+    order.sort_by(|&a, &b| faces[a as usize].c.z.total_cmp(&faces[b as usize].c.z));
+    // höchstes Dreieck: Fenster nach Mitten-Höhe für die Band-Regel
+    let tall = faces.iter().map(|f| f.hi.z - f.lo.z).fold(0.0f32, f32::max);
+    for zone in zones.iter_mut().filter(|z| z.faces.is_empty()) {
+        let (Some(rule), Some([lo, hi])) = (face_rule(zone.kind), zone.box_mm) else { continue };
+        let (lo, hi) = (V3::from(lo), V3::from(hi));
+        let mid = (lo + hi) * 0.5;
+        let reach = if rule == FaceRule::Inward { 0.0 } else { tall };
+        let a = order.partition_point(|&i| faces[i as usize].c.z < lo.z - reach);
+        let b = order.partition_point(|&i| faces[i as usize].c.z <= hi.z + reach);
+        let inside_xy = |c: &V3| c.x >= lo.x && c.x <= hi.x && c.y >= lo.y && c.y <= hi.y;
+        let touches = |f: &F| (0..3).all(|k| f.lo[k] <= hi[k] && f.hi[k] >= lo[k]);
+        let mut out: Vec<u32> = order[a..b]
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let f = &faces[i as usize];
+                match rule {
+                    FaceRule::Down => f.n.z < -0.05 && touches(f),
+                    FaceRule::Band => touches(f),
+                    FaceRule::Inward => inside_xy(&f.c) && f.n.dot(&(mid - f.c)) > 0.0,
+                }
+            })
+            .collect();
+        out.sort_unstable();
+        zone.faces = out;
     }
 }
 
@@ -446,11 +539,21 @@ struct Raw {
     /// Summe und Anzahl der Orte zusammengefasster Zonen (Ortsangabe im Text = Mittelpunkt).
     sum: V3,
     cnt: f32,
+    /// Bereich am Modell (Analyse-Rahmen); `None`: aus den Stützen bzw. nur der Ort.
+    bx: Option<(V3, V3)>,
+    /// Dreiecke des Modells, falls schon bekannt (flache Unterseite); sonst aus `bx`.
+    faces: Vec<u32>,
 }
 
 impl Raw {
     fn new(kind: RiskKind, level: Level, value: f32, limit: [f32; 2], at: [f32; 3], supports: Vec<u32>, fix: Fix) -> Self {
-        Self { kind, level, value, limit, at, z: [at[2], at[2]], supports, fix, ops: Vec::new(), aux: 0.0, sum: V3::from(at), cnt: 1.0 }
+        Self { kind, level, value, limit, at, z: [at[2], at[2]], supports, fix, ops: Vec::new(), aux: 0.0, sum: V3::from(at), cnt: 1.0, bx: None, faces: Vec::new() }
+    }
+
+    /// Bereich `[lo, hi]` am Modell (Analyse-Rahmen).
+    fn area(mut self, lo: V3, hi: V3) -> Self {
+        self.bx = Some((lo, hi));
+        self
     }
 
     fn ops(mut self, ops: Vec<EditOp>) -> Self {
@@ -517,6 +620,22 @@ impl Raw {
                 format!("{} mm² in {} mm Höhe", de(self.value, 0), de(self.at[2], 0)),
             ),
         };
+        // Hülle: Bereich am Modell, dazu die Stützen (Kontakt bis Landung) und der Ort selbst
+        let at = V3::from(self.at);
+        let (mut lo, mut hi) = self.bx.unwrap_or((at, at));
+        for s in self.supports.iter().filter_map(|&id| set.get(id)) {
+            for p in [V3::from(s.contact), V3::from(s.landing)] {
+                lo = lo.inf(&p);
+                hi = hi.sup(&p);
+            }
+        }
+        lo = lo.inf(&at);
+        hi = hi.sup(&at);
+        let radius = [lo.x, hi.x]
+            .iter()
+            .flat_map(|&x| [lo.y, hi.y].map(|y| (x, y)))
+            .flat_map(|(x, y)| [lo.z, hi.z].map(|z| (V3::new(x, y, z) - at).norm()))
+            .fold(MIN_RADIUS_MM, f32::max);
         RiskZone {
             id: 0,
             kind: self.kind,
@@ -525,7 +644,10 @@ impl Raw {
             limit: self.limit,
             at_mm: self.at,
             z_mm: self.z,
+            radius_mm: radius,
+            box_mm: Some([lo.into(), hi.into()]),
             supports: self.supports,
+            faces: self.faces,
             text,
             value_text,
             fix: self.fix,
@@ -585,6 +707,11 @@ fn merge(raw: Vec<Raw>) -> Vec<Raw> {
         let mut head = it.next().unwrap();
         for r in it {
             head.z = [head.z[0].min(r.z[0]), head.z[1].max(r.z[1])];
+            head.bx = match (head.bx, r.bx) {
+                (Some((a0, a1)), Some((b0, b1))) => Some((a0.inf(&b0), a1.sup(&b1))),
+                (a, b) => a.or(b),
+            };
+            head.faces.extend(r.faces);
             head.sum += r.sum;
             head.cnt += r.cnt;
             for id in &r.supports {
@@ -695,7 +822,12 @@ fn at_least(v: f32, lim: [f32; 2]) -> Level {
 fn print_risks(a: &Analysis, b: &Aabb, th: &RiskThresholds, out: &mut Vec<Raw>) {
     let pocket = |kind: RiskKind, level: Level, value: f32, limit: [f32; 2], p: &Pocket, fix: Fix| {
         let at = [p.centroid_mm[0], p.centroid_mm[1], 0.5 * (p.z_from_mm + p.z_to_mm)];
-        let mut r = Raw::new(kind, level, value, limit, at, vec![], fix);
+        // Bereich: Kreis der größten Fläche (großzügig, auch für längliche Mulden) über die Höhe;
+        // die Dreiecke filtert [`attach_faces`] auf die zur Mulde gewandten Flächen
+        let r = 1.3 * (p.max_area_mm2 / std::f32::consts::PI).sqrt() + a.voxel_mm;
+        let lo = V3::new(at[0] - r, at[1] - r, p.z_from_mm - a.layer_mm);
+        let hi = V3::new(at[0] + r, at[1] + r, p.z_to_mm + a.layer_mm);
+        let mut r = Raw::new(kind, level, value, limit, at, vec![], fix).area(lo, hi);
         r.z = [p.z_from_mm, p.z_to_mm];
         r
     };
@@ -722,14 +854,23 @@ fn print_risks(a: &Analysis, b: &Aabb, th: &RiskThresholds, out: &mut Vec<Raw>) 
     let level = th.peel_level(peel);
     if level != Level::Green {
         let at = [0.5 * (b.min[0] + b.max[0]), 0.5 * (b.min[1] + b.max[1]), a.cross_section.max_peel_z_mm];
-        out.push(Raw::new(RiskKind::PeelArea, level, peel, th.peel_area_mm2, at, vec![], Fix::Tilt));
+        // Bereich: Querschnitt in dieser Höhe (Band um das Modell, ± eine Schicht)
+        let lo = V3::new(b.min[0], b.min[1], at[2] - a.layer_mm);
+        let hi = V3::new(b.max[0], b.max[1], at[2] + a.layer_mm);
+        out.push(Raw::new(RiskKind::PeelArea, level, peel, th.peel_area_mm2, at, vec![], Fix::Tilt).area(lo, hi));
     }
 }
 
 /// Größte zusammenhängende, fast waagrechte Abwärtsfläche: Fläche (mm²), Schwerpunkt, Hülle
 /// (min, max). Dreiecke hängen über gemeinsame Ecken zusammen (Lage auf 1 µm gerundet, damit
 /// auch unverschweißte Netze zusammenhängen).
+#[cfg(test)]
 pub(crate) fn largest_flat_underside(m: &Mesh, tilt_deg: f32) -> Option<(f32, V3, V3, V3)> {
+    largest_flat_underside_faces(m, tilt_deg).map(|(a, c, lo, hi, _)| (a, c, lo, hi))
+}
+
+/// Wie [`largest_flat_underside`], dazu die Dreiecke der Fläche (aufsteigend).
+fn largest_flat_underside_faces(m: &Mesh, tilt_deg: f32) -> Option<(f32, V3, V3, V3, Vec<u32>)> {
     let cos = tilt_deg.to_radians().cos();
     let flat: Vec<usize> = (0..m.faces.len()).filter(|&i| m.normal(i).z < -cos).collect();
     if flat.is_empty() {
@@ -760,28 +901,30 @@ pub(crate) fn largest_flat_underside(m: &Mesh, tilt_deg: f32) -> Option<(f32, V3
             }
         }
     }
-    // je Gruppe: Fläche, flächengewichtete Mitte, Hülle
-    let mut groups: BTreeMap<usize, (f32, V3, V3, V3)> = BTreeMap::new();
+    // je Gruppe: Fläche, flächengewichtete Mitte, Hülle, Dreiecke
+    type Group = (f32, V3, V3, V3, Vec<u32>);
+    let mut groups: BTreeMap<usize, Group> = BTreeMap::new();
     for (k, &f) in flat.iter().enumerate() {
         let g = find(&mut parent, k);
         let t = m.tri(f);
         let a = m.face_area(f);
         let c = (t[0] + t[1] + t[2]) / 3.0;
-        let e = groups.entry(g).or_insert((0.0, V3::zeros(), V3::repeat(f32::INFINITY), V3::repeat(f32::NEG_INFINITY)));
+        let e = groups.entry(g).or_insert((0.0, V3::zeros(), V3::repeat(f32::INFINITY), V3::repeat(f32::NEG_INFINITY), Vec::new()));
         e.0 += a;
         e.1 += c * a;
         for v in t {
             e.2 = e.2.inf(&v);
             e.3 = e.3.sup(&v);
         }
+        e.4.push(f as u32);
     }
-    let (area, sum, lo, hi) = groups.into_values().max_by(|a, b| a.0.total_cmp(&b.0))?;
-    (area > 0.0).then(|| (area, sum / area, lo, hi))
+    let (area, sum, lo, hi, faces) = groups.into_values().max_by(|a, b| a.0.total_cmp(&b.0))?;
+    (area > 0.0).then(|| (area, sum / area, lo, hi, faces))
 }
 
 /// Große flache Unterseite (nur Gelb, Vorschlag: kippen).
 fn flat_underside(m: &Mesh, set: &SupportSet, th: &RiskThresholds, out: &mut Vec<Raw>) {
-    let Some((area, c, lo, hi)) = largest_flat_underside(m, th.flat_tilt_deg) else { return };
+    let Some((area, c, lo, hi, faces)) = largest_flat_underside_faces(m, th.flat_tilt_deg) else { return };
     let many = set.supports.len() > th.flat_underside_supports && area >= th.flat_underside_min_mm2;
     if area < th.flat_underside_mm2 && !many {
         return;
@@ -794,7 +937,9 @@ fn flat_underside(m: &Mesh, set: &SupportSet, th: &RiskThresholds, out: &mut Vec
         .map(|s| s.id)
         .collect();
     let lim = [th.flat_underside_mm2, th.flat_underside_mm2];
-    out.push(Raw::new(RiskKind::FlatUnderside, Level::Yellow, area, lim, [c.x, c.y, c.z], ids, Fix::Tilt));
+    let mut r = Raw::new(RiskKind::FlatUnderside, Level::Yellow, area, lim, [c.x, c.y, c.z], ids, Fix::Tilt).area(lo, hi);
+    r.faces = faces;
+    out.push(r);
 }
 
 /// Treffer der Spannweiten-Prüfung: je Schicht und zusammenhängender Zone der weiteste Punkt.
@@ -1023,7 +1168,10 @@ fn tip_load(m: &Mesh, set: &SupportSet, th: &RiskThresholds, out: &mut Vec<Raw>)
             continue;
         }
         let at = [t.far.x, t.far.y, t.far.z];
-        let mut r = Raw::new(RiskKind::TipLoad, level, ratio, th.area_per_tip, s.contact, vec![id], Fix::AddNear { x: at[0], y: at[1], z: at[2] });
+        let (c, f) = (V3::from(s.contact), t.far);
+        let e = V3::repeat(0.25 * set.params.spacing_mm.max(0.3));
+        let mut r = Raw::new(RiskKind::TipLoad, level, ratio, th.area_per_tip, s.contact, vec![id], Fix::AddNear { x: at[0], y: at[1], z: at[2] })
+            .area(c.inf(&f) - e, c.sup(&f) + e);
         r.ops = vec![add_op(at)];
         r.aux = t.area;
         out.push(r);
@@ -1075,14 +1223,25 @@ fn hold(g: &Grid, set: &SupportSet, prof: &[(f32, f32, f32)], q_min_pct: f32, th
         // Ort: Schwerpunkt des Querschnitts
         let k = ((z / g.layer).floor() as usize).min(g.layers.len().saturating_sub(1));
         let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0usize);
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         for (i, &v) in g.layers[k].iter().enumerate() {
             if v == 1 {
-                sx += (i % g.w) as f64;
-                sy += (i / g.w) as f64;
+                let (x, y) = ((i % g.w) as f32, (i / g.w) as f32);
+                sx += x as f64;
+                sy += y as f64;
                 n += 1;
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
             }
         }
         let [cx, cy] = if n > 0 { g.center((sx / n as f64) as f32, (sy / n as f64) as f32) } else { [0.0, 0.0] };
+        // Bereich: Querschnitt dieser Schicht (Band um das Modell, ± eine Schicht)
+        let (lo, hi) = if n > 0 {
+            let ([ax, ay], [bx, by]) = (g.center(x0, y0), g.center(x1, y1));
+            let h = 0.5 * g.voxel;
+            (V3::new(ax - h, ay - h, z - g.layer), V3::new(bx + h, by + h, z + g.layer))
+        } else {
+            (V3::new(cx, cy, z - g.layer), V3::new(cx, cy, z + g.layer))
+        };
         let mut below: Vec<_> = set
             .supports
             .iter()
@@ -1098,7 +1257,7 @@ fn hold(g: &Grid, set: &SupportSet, prof: &[(f32, f32, f32)], q_min_pct: f32, th
                 vec![EditOp::SetSize { ids, tip_diameter_mm: Some(tip_max), shaft_diameter_mm: None }],
             )
         };
-        let mut r = Raw::new(RiskKind::Hold, level, q * 100.0, lim, [cx, cy, z], vec![], fix);
+        let mut r = Raw::new(RiskKind::Hold, level, q * 100.0, lim, [cx, cy, z], vec![], fix).area(lo, hi);
         r.ops = ops;
         out.push(r);
     }
@@ -1460,5 +1619,139 @@ mod tests {
         let map = risks_full(&m, &set, &r, &RiskThresholds::default());
         assert!(has(&map, RiskKind::Island, Level::Red), "{:#?}", map.zones);
         assert!(map.zones.iter().any(|z| z.text.starts_with("Teil ohne Halt")));
+    }
+
+    /// Paket 9: Jede Zone hat einen Anker (Ort + Radius ≥ 1 mm) innerhalb der Hülle von Modell und
+    /// Stützen und eine Geometrie fürs Overlay: Bereichs-Zonen Dreiecke des Modells, Stützen-Zonen
+    /// ihre Stützen. Hülle enthält den Ort, Dreiecks-Indizes gültig und aufsteigend.
+    #[test]
+    fn every_zone_has_anchor_and_geometry() {
+        let corner = cuboid(V3::zeros(), V3::repeat(13.2));
+        let plate = cuboid(V3::zeros(), V3::new(120.0, 90.0, 3.0));
+        let mut cases: Vec<(&str, Mesh, [f32; 3], SupportSet, SupportReport)> = Vec::new();
+        let mut add = |name: &'static str, m: Mesh, rot: [f32; 3], edit: &dyn Fn(&mut SupportSet)| {
+            let (mut set, _) = generate(&m, rot, &SupportParams::default(), &Cosmetic::default());
+            edit(&mut set);
+            let r = report(&m.oriented(rot).0, &set, 0);
+            cases.push((name, m, rot, set, r));
+        };
+        add("Napf", tm::cup(), [0.0; 3], &|_| {});
+        add("Harzfalle", tm::cup(), [180.0, 0.0, 0.0], &|_| {});
+        add("Platte", plate, [0.0; 3], &|_| {});
+        add("Ecke", corner, [45.0, 35.26, 0.0], &|s| s.retain(|s| s.source == Source::Minimum));
+        add("dünn", tm::cube(), [0.0; 3], &|s| s.retain(|s| s.id % 4 == 0));
+        add("Insel", tm::cube(), [0.0; 3], &|s| s.retain(|_| false));
+        add("Haken", tm::island_hook(), [0.0; 3], &|s| {
+            s.braces.clear();
+            for x in &mut s.supports {
+                x.shaft_diameter_mm = 0.5;
+                x.landing[2] = x.contact[2] - 45.0;
+            }
+        });
+        let mut kinds = std::collections::BTreeSet::new();
+        for (name, m, rot, set, r) in &cases {
+            let map = risks_full(m, set, r, &RiskThresholds::default());
+            let b = m.oriented(*rot).0.bounds();
+            let (mut lo, mut hi) = (V3::from(b.min), V3::from(b.max));
+            for s in &set.supports {
+                for p in [V3::from(s.contact), V3::from(s.landing)] {
+                    lo = lo.inf(&p);
+                    hi = hi.sup(&p);
+                }
+            }
+            assert!(!map.zones.is_empty(), "{name}: keine Zonen");
+            for z in &map.zones {
+                kinds.insert(z.kind);
+                let at = V3::from(z.at_mm);
+                let eps = 1e-3;
+                assert!((0..3).all(|k| at[k] >= lo[k] - eps && at[k] <= hi[k] + eps), "{name} {:?}: Anker {at:?} außerhalb {lo:?}–{hi:?}", z.kind);
+                assert!(z.radius_mm >= MIN_RADIUS_MM, "{name} {:?}: Radius {}", z.kind, z.radius_mm);
+                let [blo, bhi] = z.box_mm.expect("Hülle");
+                assert!((0..3).all(|k| blo[k] <= z.at_mm[k] + eps && z.at_mm[k] <= bhi[k] + eps), "{name} {:?}: Ort nicht in der Hülle", z.kind);
+                // die Kugel um den Anker umschließt die Hülle
+                for c in [blo, bhi] {
+                    assert!((V3::from(c) - at).norm() <= z.radius_mm + eps, "{name} {:?}: Hülle größer als Radius", z.kind);
+                }
+                assert!(z.faces.windows(2).all(|w| w[0] < w[1]) && z.faces.iter().all(|&f| (f as usize) < m.faces.len()));
+                match face_rule(z.kind) {
+                    Some(_) => assert!(!z.faces.is_empty(), "{name} {:?}: keine Dreiecke", z.kind),
+                    None if z.kind == RiskKind::FlatUnderside => assert!(!z.faces.is_empty()),
+                    None => assert!(!z.supports.is_empty() && z.faces.is_empty(), "{name} {:?}: Stützen-Zone ohne Stützen", z.kind),
+                }
+            }
+        }
+        for k in [RiskKind::SuctionCup, RiskKind::ResinTrap, RiskKind::PeelArea, RiskKind::FlatUnderside, RiskKind::Hold, RiskKind::TipLoad, RiskKind::Span, RiskKind::Island, RiskKind::Slender, RiskKind::LongSupport] {
+            assert!(kinds.contains(&k), "{k:?} nicht geprüft: {kinds:?}");
+        }
+    }
+
+    /// Paket 9: „Lange Stützen“ nennt genau die Stützen ab der Gelb-Grenze (40 mm); die Hülle
+    /// reicht vom höchsten Kontakt bis zur tiefsten Landung.
+    #[test]
+    fn long_support_zone_lists_its_supports() {
+        let m = tm::cube();
+        let (mut set, _) = generate(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let long: Vec<u32> = set.supports.iter().step_by(7).map(|s| s.id).collect();
+        for s in set.supports.iter_mut().filter(|s| long.contains(&s.id)) {
+            s.landing[2] = s.contact[2] - 45.0;
+        }
+        let r = report(&m.oriented([0.0; 3]).0, &set, 0);
+        let map = risks_full(&m, &set, &r, &RiskThresholds::default());
+        let z = map.zones.iter().find(|z| z.kind == RiskKind::LongSupport).expect("lange Stützen");
+        let mut ids = z.supports.clone();
+        ids.sort_unstable();
+        assert_eq!(ids, long);
+        let [lo, hi] = z.box_mm.unwrap();
+        let min_landing = set.supports.iter().filter(|s| long.contains(&s.id)).map(|s| s.landing[2]).fold(f32::INFINITY, f32::min);
+        assert!((lo[2] - min_landing).abs() < 1e-4 && hi[2] >= z.at_mm[2]);
+        assert!(z.faces.is_empty());
+    }
+
+    /// Paket 9: Die Dreiecke des Saugnapfs (Becher, Öffnung zur Folie) liegen in der Napf-Fläche:
+    /// innen (Radius ≤ 10 mm), zwischen Boden innen (z = 2) und Rand (z = 20), der Mulde
+    /// zugewandt – Boden innen und Innenwand sind dabei, Außenwand, Rand und Unterseite nicht.
+    #[test]
+    fn suction_cup_faces_lie_in_the_cup() {
+        let m = tm::cup();
+        let (set, r) = generate(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let map = risks_full(&m, &set, &r, &RiskThresholds::default());
+        let z = map.zones.iter().find(|z| z.kind == RiskKind::SuctionCup).expect("Saugnapf");
+        let (o, _) = m.oriented([0.0; 3]);
+        assert!(!z.faces.is_empty());
+        let (mut floor, mut wall) = (0, 0);
+        for &f in &z.faces {
+            let t = o.tri(f as usize);
+            let c = (t[0] + t[1] + t[2]) / 3.0;
+            let n = o.normal(f as usize);
+            let r = c.xy().norm();
+            assert!(r <= 10.0 + 1e-3, "Dreieck {f} außerhalb der Mulde: r = {r}");
+            assert!(c.z >= 2.0 - 1e-3 && c.z <= 20.0 + 1e-3, "Dreieck {f}: z = {}", c.z);
+            if n.z > 0.9 {
+                floor += 1;
+                assert!((c.z - 2.0).abs() < 1e-3, "Boden innen bei z = 2: {}", c.z);
+            } else if n.z.abs() < 0.1 {
+                wall += 1;
+                assert!(n.xy().dot(&(-c.xy())) > 0.0, "Wand nach innen");
+            }
+        }
+        assert!(floor > 0 && wall > 0, "Boden {floor}, Wand {wall}");
+        // Anker in der Mulde
+        assert!(V3::from(z.at_mm).xy().norm() < 1.0 && z.at_mm[2] > 2.0 && z.at_mm[2] < 20.0, "{:?}", z.at_mm);
+    }
+
+    /// Ältere Karten ohne Overlay-Felder bleiben lesbar (Radius 0, keine Hülle, keine Dreiecke).
+    #[test]
+    fn zone_without_overlay_fields_deserializes() {
+        let m = tm::cup();
+        let (set, r) = generate(&m, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        let map = risks_full(&m, &set, &r, &RiskThresholds::default());
+        let mut v = serde_json::to_value(&map.zones[0]).unwrap();
+        assert!(v.get("faces").is_some() && v.get("radius_mm").is_some());
+        for k in ["radius_mm", "box_mm", "faces"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        let old: RiskZone = serde_json::from_value(v).unwrap();
+        assert_eq!((old.radius_mm, old.box_mm, old.faces.len()), (0.0, None, 0));
+        assert_eq!(old.text, map.zones[0].text);
     }
 }

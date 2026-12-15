@@ -197,7 +197,8 @@ fn risks_json(m: &supportgen::RiskMap, top: usize) -> Value {
         .map(|z| {
             json!({
                 "id": z.id, "kind": z.kind, "level": z.level, "text": z.text, "value_text": z.value_text,
-                "value": z.value, "limit": z.limit, "at_mm": z.at_mm, "z_mm": z.z_mm,
+                // Anker (Ort + Radius) statt Dreiecks-/Hüllenlisten – die braucht nur das Overlay in ORSA
+                "value": z.value, "limit": z.limit, "at_mm": z.at_mm, "radius_mm": z.radius_mm, "z_mm": z.z_mm,
                 "supports": z.supports.iter().take(10).collect::<Vec<_>>(), "fix": z.fix, "ops": z.ops,
             })
         })
@@ -642,7 +643,7 @@ Danach automatische Verifikation.")]
     }
 
     #[tool(description = "Risikokarte der aktuellen Stützen: Zonen mit Ampel (green/yellow/red), Alltagstext \
-(z. B. „Lange, dünne Stütze hinten links“), Kennzahl, Ort (at_mm, Analyse-Rahmen), Vorschlag `fix` und fertige \
+(z. B. „Lange, dünne Stütze hinten links“), Kennzahl, Ort (at_mm + radius_mm, Analyse-Rahmen), Vorschlag `fix` und fertige \
 `ops` für edit_supports. Kennzahlen: Spannweite, Fläche je Spitze, Schlankheit, Halt-Quote q(z), Sichtflächen, \
 Inseln, flache Unterseite, dazu aus der Analyse (gleiche Lage, Schwellen wie CLAUDE.md): Saugnapf, geschlossener \
 Hohlraum, Harzfalle, Abzugsfläche (fix tilt bzw. cad_hole, keine ops). Dieselbe Karte wie die Halt-Karte in ORSA. Schwellen sind Startwerte (unkalibriert) – Ergebnis nie „druckfertig“ nennen. Rot: zuerst Preset/Parameter \
@@ -899,6 +900,11 @@ mod tests {
         assert!(note.contains(&format!("Stützen aus ORSA übernommen: {}", ribbon.supports.len())), "{note}");
         let risks: Value = serde_json::from_str(&text(&r, 1)).unwrap();
         assert!(risks["level"].is_string(), "{risks}");
+        // Zonen knapp: Anker (Ort + Radius), keine Dreiecks- oder Hüllenlisten
+        for z in risks["zones"].as_array().unwrap() {
+            assert!(z["at_mm"].is_array() && z["radius_mm"].as_f64().is_some_and(|r| r >= 1.0), "{z}");
+            assert!(z.get("faces").is_none() && z.get("box_mm").is_none(), "{z}");
+        }
         let r = server.support_risks(Parameters(RisksArgs { top: None })).await.unwrap();
         assert_eq!(r.content.len(), 1, "unverändert: kein Hinweis");
 
