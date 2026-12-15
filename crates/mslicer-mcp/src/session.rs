@@ -415,7 +415,15 @@ zuerst load_from_mslicer"
         self.check_applied(rot)?;
         let rot = rot.unwrap_or(self.rotation);
         self.rotation = rot;
-        let (set, rep) = supportgen::generate(self.mesh()?, rot, &params.unwrap_or_default(), &self.effective_cosmetic());
+        let params = params.unwrap_or_default();
+        let cosmetic = self.effective_cosmetic();
+        // gesperrte Stützen (Nutzer in ORSA) bleiben bei gleicher Lage erhalten
+        let (set, rep) = match &self.supports {
+            Some(prev) if prev.rotation_deg == rot && prev.locked().next().is_some() => {
+                supportgen::regenerate(self.mesh()?, prev, &params, &cosmetic)
+            }
+            _ => supportgen::generate(self.mesh()?, rot, &params, &cosmetic),
+        };
         self.supports = Some(set);
         self.support_report = Some(rep.clone());
         Ok(rep)
@@ -426,7 +434,7 @@ zuerst load_from_mslicer"
         let mesh = self.mesh.as_ref().ok_or_else(|| anyhow!("Kein Modell geladen"))?;
         let set = self.supports.as_mut().ok_or_else(|| anyhow!("Keine Stützen – zuerst generate_supports"))?;
         let mut tmp = set.clone();
-        let rep = supportgen::apply_edits(mesh, &mut tmp, ops, &cosmetic).map_err(|e| anyhow!(e))?;
+        let rep = supportgen::apply_edits(mesh, &mut tmp, ops, &cosmetic, supportgen::Actor::Assistant).map_err(|e| anyhow!(e))?;
         *set = tmp; // atomar: bei Fehler bleibt der alte Stand
         self.support_report = Some(rep.clone());
         Ok(rep)
@@ -450,7 +458,7 @@ zuerst load_from_mslicer"
             .collect();
         let (model_mesh, sup_mesh, z_off, islands) = match (&self.supports, show(ov.supports)) {
             (Some(set), true) => {
-                let (m, s) = supportgen::print_meshes(&oriented, set);
+                let (m, s) = supportgen::print_scene(&oriented, set);
                 let isl = self.support_report.as_ref().map(|r| r.unsupported_islands.clone()).unwrap_or_default();
                 (m, Some(s), set.model_z_offset(), isl)
             }
@@ -505,7 +513,7 @@ zuerst load_from_mslicer"
                 );
             }
         let (m, s) = match &self.supports {
-            Some(set) => supportgen::print_meshes(&oriented, set),
+            Some(set) => supportgen::print_scene(&oriented, set),
             None => (oriented.clone(), Mesh::default()),
         };
         let meshes: Vec<&Mesh> = if s.faces.is_empty() { vec![&m] } else { vec![&m, &s] };
@@ -548,7 +556,7 @@ impl Session {
         let mut objs = Vec::new();
         let (islands, z_off) = match &self.supports {
             Some(set) => {
-                let (m, s) = supportgen::print_meshes(&oriented, set);
+                let (m, s) = supportgen::print_scene(&oriented, set);
                 objs.push(SceneObject {
                     name: format!("{name} (ORSA)"),
                     mesh: m,

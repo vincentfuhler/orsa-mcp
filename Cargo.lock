@@ -2327,6 +2327,7 @@ dependencies = [
  "nalgebra 0.34.2",
  "schemars",
  "serde",
+ "serde_json",
  "testmodels",
 ]
 

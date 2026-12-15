@@ -526,7 +526,8 @@ und per Raster verifizieren. Report listet Stützen (IDs, Kontakt im Analyse-Rah
     }
 
     #[tool(description = "Stützen gezielt ändern: add {x,y,z?}, remove {id}, remove_in_radius {x,y,z?,radius_mm}, \
-move {id,x,y,z?}, set_size {ids,tip_diameter_mm?,shaft_diameter_mm?}, support_islands. Koordinaten im Analyse-Rahmen. \
+move {id,x,y,z?}, set_size {ids,tip_diameter_mm?,shaft_diameter_mm?}, support_islands, set_locked {ids,locked} \
+(gesperrte bleiben bei generate_supports erhalten). Koordinaten im Analyse-Rahmen. \
 Danach automatische Verifikation.")]
     async fn edit_supports(&self, Parameters(a): Parameters<EditArgs>) -> Result<CallToolResult, McpError> {
         let n_ops = a.ops.len();

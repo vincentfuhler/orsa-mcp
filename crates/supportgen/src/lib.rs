@@ -9,10 +9,23 @@
 //!
 //! Eigene Herleitung (Raster-/Strahl-Ansatz); kein Code aus PrusaSlicer/UVtools (AGPL).
 //! Siehe ARCHITECTURE.md §Algorithmen für Literatur und Roadmap (Baumstützen, Querstreben).
+//!
+//! Aufteilung (Konzept Stützen v2, A1):
+//! - [`model`]: Datenmodell (`SupportSet`, `Support`, `Brace`, `Raft`, `Source`) – stabil, serde.
+//! - [`geometry`]: `print_meshes` (Netz + `FaceRanges`) – einzige Geometrie-Quelle.
+//! - dieses Modul: Erzeugung (`generate`, `regenerate`), Bearbeiten (`apply_edits`),
+//!   Verifikation/Report. Erzeugungslogik ändert nur dieses Modul.
+
+pub mod geometry;
+pub mod model;
+#[cfg(test)]
+mod model_tests;
+
+pub use geometry::{FaceRanges, GEOMETRY_VERSION, SupportFaces, convex_hull, print_meshes, print_scene};
+pub use model::{Actor, Brace, LOCK_RADIUS_MM, Raft, SUPPORT_SET_VERSION, Source, Support, SupportDiff, SupportSet};
 
 use analyze::{Cosmetic, Island, overhang_mask, raster::rasterize};
-use meshkit::{Mesh, V3, primitives, rays::VerticalIndex};
-use nalgebra::Vector2;
+use meshkit::{Mesh, V3, rays::VerticalIndex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -68,43 +81,6 @@ impl Default for SupportParams {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Source {
-    Overhang,
-    Island,
-    Manual,
-}
-
-/// Koordinaten im Analyse-Rahmen (rotiertes Modell, tiefster Punkt z=0, XY zentriert).
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct Support {
-    pub id: u32,
-    pub contact: [f32; 3],
-    /// Landepunkt (z < 0 = Raft).
-    pub landing: [f32; 3],
-    pub on_model: bool,
-    pub tip_diameter_mm: f32,
-    pub shaft_diameter_mm: f32,
-    pub source: Source,
-    pub cosmetic: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SupportSet {
-    pub rotation_deg: [f32; 3],
-    pub params: SupportParams,
-    pub supports: Vec<Support>,
-    pub next_id: u32,
-}
-
-impl SupportSet {
-    /// z-Versatz Analyse-Rahmen → Druck-Rahmen (Plattform z=0).
-    pub fn model_z_offset(&self) -> f32 {
-        self.params.raft_thickness_mm + self.params.lift_mm
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum EditOp {
@@ -117,12 +93,15 @@ pub enum EditOp {
     SetSize { ids: Vec<u32>, tip_diameter_mm: Option<f32>, shaft_diameter_mm: Option<f32> },
     /// Verbleibende Inseln automatisch nachstützen.
     SupportIslands,
+    /// Stützen sperren (bleiben beim Neu-Generieren) bzw. entsperren.
+    SetLocked { ids: Vec<u32>, locked: bool },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SupportReport {
     pub rotation_deg: [f32; 3],
     pub count: usize,
+    /// [automatisch (Überhang/tiefster Punkt/Kante/Abzug), Insel, manuell/Claude]
     pub by_source: [usize; 3],
     pub on_model: usize,
     pub contacts_on_cosmetic: usize,
@@ -189,10 +168,33 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Stützen für `model` in Lage `rot_deg` neu erzeugen und verifizieren.
 pub fn generate(model: &Mesh, rot_deg: [f32; 3], p: &SupportParams, cosmetic: &Cosmetic) -> (SupportSet, SupportReport) {
+    let set = SupportSet::new(rot_deg, p.clone());
+    generate_into(model, set, cosmetic)
+}
+
+/// Neu generieren mit neuen Parametern, gleiche Lage wie `prev`: gesperrte Stützen (und
+/// Querstreben zwischen ihnen) bleiben mit ihrer ID erhalten, im Umkreis
+/// [`LOCK_RADIUS_MM`] um ihre Kontakte entstehen keine Rasterstützen. Neue IDs setzen
+/// `prev.next_id` fort, `rev` = `prev.rev + 1`.
+pub fn regenerate(model: &Mesh, prev: &SupportSet, p: &SupportParams, cosmetic: &Cosmetic) -> (SupportSet, SupportReport) {
+    let mut set = SupportSet::new(prev.rotation_deg, p.clone());
+    set.supports = prev.locked().cloned().collect();
+    set.braces = prev.braces.iter().filter(|b| set.get(b.a).is_some() && set.get(b.b).is_some()).cloned().collect();
+    set.next_id = prev.next_id.max(set.supports.iter().map(|s| s.id + 1).max().unwrap_or(1));
+    set.rev = prev.rev + 1;
+    generate_into(model, set, cosmetic)
+}
+
+/// Erzeugung in einen (ggf. mit gesperrten Stützen vorbelegten) Satz.
+fn generate_into(model: &Mesh, mut set: SupportSet, cosmetic: &Cosmetic) -> (SupportSet, SupportReport) {
+    let p = set.params.clone();
+    let p = &p;
+    let rot_deg = set.rotation_deg;
     let (m, _) = model.oriented(rot_deg);
     let ctx = Ctx::new(&m, p, cosmetic.mask(model));
-    let mut set = SupportSet { rotation_deg: rot_deg, params: p.clone(), supports: Vec::new(), next_id: 1 };
+    let kept: Vec<V3> = set.supports.iter().map(|s| V3::from(s.contact)).collect();
     let mut skipped = 0;
 
     let b = m.bounds();
@@ -207,6 +209,9 @@ pub fn generate(model: &Mesh, rot_deg: [f32; 3], p: &SupportParams, cosmetic: &C
             for i in 0..hits.len() {
                 let h = hits[i];
                 if h.nz >= 0.0 || !ctx.ov[h.face as usize] {
+                    continue;
+                }
+                if kept.iter().any(|k| (k - V3::new(x, y, h.z)).norm() < LOCK_RADIUS_MM) {
                     continue;
                 }
                 if p.avoid_cosmetic && ctx.cos[h.face as usize] {
@@ -234,18 +239,23 @@ fn try_push(set: &mut SupportSet, ctx: &Ctx, c: [f32; 3], landing: Option<f32>, 
         && (!p.allow_on_model || c[2] - lz < 1.0 || ctx.in_closed_cavity(c[0], c[1], lz, c[2])) {
             return false;
         }
-    let raft_z = -p.lift_mm;
-    set.supports.push(Support {
-        id: set.next_id,
+    let raft_z = -set.raft.lift_mm;
+    let n = ctx.m.normal(face as usize);
+    let s = Support {
+        id: 0,
         contact: c,
+        normal: Some([n.x, n.y, n.z]),
         landing: [c[0], c[1], landing.unwrap_or(raft_z)],
         on_model: landing.is_some(),
         tip_diameter_mm: p.tip_diameter_mm,
         shaft_diameter_mm: p.shaft_diameter_mm,
+        base_diameter_mm: p.base_diameter_mm,
         source: src,
         cosmetic: ctx.cos.get(face as usize).copied().unwrap_or(false),
-    });
-    set.next_id += 1;
+        locked: false,
+        group: None,
+    };
+    set.push(s);
     true
 }
 
@@ -288,7 +298,7 @@ pub fn verify_voxel(p: &SupportParams) -> f32 {
 
 /// Rastert Druck-Szene, liefert Inseln (z im Analyse-Rahmen) und Voxelgröße.
 pub fn verify(m: &Mesh, set: &SupportSet) -> (Vec<Island>, f32) {
-    let (model, sup) = print_meshes(m, set);
+    let (model, sup) = print_scene(m, set);
     let mut all = model;
     all.append(&sup);
     let v = verify_voxel(&set.params);
@@ -304,110 +314,22 @@ pub fn verify(m: &Mesh, set: &SupportSet) -> (Vec<Island>, f32) {
     (isl, v)
 }
 
-/// Modell und Stützen (inkl. Raft) im Druck-Rahmen: Plattform z=0, XY um Modellmitte.
-pub fn print_meshes(m_oriented: &Mesh, set: &SupportSet) -> (Mesh, Mesh) {
-    let p = &set.params;
-    let off = set.model_z_offset();
-    let mut model = m_oriented.clone();
-    model.translate(V3::new(0.0, 0.0, off));
-    let mut out = Mesh::default();
-    let seg = p.segments.max(6);
-    let raft_top = p.raft_thickness_mm;
-    let mut raft_pts: Vec<Vector2<f32>> = Vec::new();
-    let pen = p.tip_penetration_mm;
-    for s in &set.supports {
-        let tip_r = s.tip_diameter_mm * 0.5;
-        let r = s.shaft_diameter_mm * 0.5;
-        let c = V3::from(s.contact) + V3::new(0.0, 0.0, off);
-        let top = c + V3::new(0.0, 0.0, pen);
-        let tl = p.tip_length_mm;
-        if s.on_model {
-            let l = V3::from(s.landing) + V3::new(0.0, 0.0, off);
-            let gap = c.z - l.z;
-            if gap < 2.0 * tl {
-                let mid = V3::new(c.x, c.y, (c.z + l.z) * 0.5);
-                out.append(&primitives::frustum(l - V3::z() * pen, tip_r, mid, r.min(gap * 0.4), seg));
-                out.append(&primitives::frustum(mid, r.min(gap * 0.4), top, tip_r, seg));
-            } else {
-                let lb = l - V3::z() * pen;
-                let lt = l + V3::z() * tl;
-                let t = c - V3::z() * tl;
-                out.append(&primitives::frustum(lb, tip_r, lt, r, seg));
-                out.append(&primitives::cylinder(lt, t, r, seg));
-                out.append(&primitives::frustum(t, r, top, tip_r, seg));
-            }
-        } else {
-            let base_h = 1.0f32;
-            let base_r = p.base_diameter_mm * 0.5;
-            let b0 = V3::new(c.x, c.y, raft_top - 0.2);
-            let b1 = V3::new(c.x, c.y, raft_top + base_h);
-            let t = V3::new(c.x, c.y, (c.z - tl).max(b1.z));
-            out.append(&primitives::frustum(b0, base_r, b1, r, seg));
-            if t.z > b1.z {
-                out.append(&primitives::cylinder(b1, t, r, seg));
-            }
-            out.append(&primitives::frustum(t, r, top, tip_r, seg));
-            let rr = base_r + p.raft_margin_mm;
-            for k in 0..12 {
-                let a = k as f32 / 12.0 * std::f32::consts::TAU;
-                raft_pts.push(Vector2::new(c.x + rr * a.cos(), c.y + rr * a.sin()));
-            }
-        }
-    }
-    if raft_pts.len() >= 3 {
-        let hull = convex_hull(raft_pts);
-        out.append(&primitives::extrude(&hull, 0.0, raft_top));
-    }
-    (model, out)
-}
-
-pub fn convex_hull(mut p: Vec<Vector2<f32>>) -> Vec<Vector2<f32>> {
-    p.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
-    p.dedup();
-    if p.len() < 3 {
-        return p;
-    }
-    let cross = |o: Vector2<f32>, a: Vector2<f32>, b: Vector2<f32>| (a - o).x * (b - o).y - (a - o).y * (b - o).x;
-    let mut lower: Vec<Vector2<f32>> = Vec::new();
-    for &q in &p {
-        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], q) <= 0.0 {
-            lower.pop();
-        }
-        lower.push(q);
-    }
-    let mut upper: Vec<Vector2<f32>> = Vec::new();
-    for &q in p.iter().rev() {
-        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], q) <= 0.0 {
-            upper.pop();
-        }
-        upper.push(q);
-    }
-    lower.pop();
-    upper.pop();
-    lower.extend(upper);
-    lower
-}
-
 pub fn report(m: &Mesh, set: &SupportSet, skipped: usize) -> SupportReport {
     let (islands, v) = verify(m, set);
     let mut by = [0usize; 3];
     for s in &set.supports {
         by[match s.source {
-            Source::Overhang => 0,
             Source::Island => 1,
-            Source::Manual => 2,
+            Source::Manual | Source::Assistant => 2,
+            _ => 0,
         }] += 1;
     }
-    let (_, sup) = print_meshes(m, set);
+    let (sup, _) = print_meshes(set);
     let raft = set.supports.iter().any(|s| !s.on_model).then(|| {
         let b = sup.bounds();
         [b.size()[0], b.size()[1]]
     });
-    let max_len = set
-        .supports
-        .iter()
-        .map(|s| s.contact[2] - s.landing[2])
-        .fold(0.0, f32::max);
+    let max_len = set.supports.iter().map(Support::length_mm).fold(0.0, f32::max);
     let off = set.model_z_offset();
     let total_h = m.bounds().max[2] + off;
     let mut w = Vec::new();
@@ -443,18 +365,30 @@ pub fn report(m: &Mesh, set: &SupportSet, skipped: usize) -> SupportReport {
     }
 }
 
-pub fn apply_edits(model: &Mesh, set: &mut SupportSet, ops: &[EditOp], cosmetic: &Cosmetic) -> Result<SupportReport, String> {
+/// Änderungen anwenden und verifizieren. `actor` bestimmt die Herkunft neuer Stützen
+/// (`Manual` bzw. `Assistant`); bei [`Actor::User`] werden neue, verschobene und in der Größe
+/// geänderte Stützen gesperrt. Erhöht `set.rev`. Bei `Err` kann `set` teilweise geändert sein
+/// (Aufrufer arbeitet auf einer Kopie).
+pub fn apply_edits(
+    model: &Mesh,
+    set: &mut SupportSet,
+    ops: &[EditOp],
+    cosmetic: &Cosmetic,
+    actor: Actor,
+) -> Result<SupportReport, String> {
     let (m, _) = model.oriented(set.rotation_deg);
     let ctx = Ctx::new(&m, &set.params, cosmetic.mask(model));
+    let lock = actor == Actor::User;
     for op in ops {
         match op {
             EditOp::Add { x, y, z, tip_diameter_mm, shaft_diameter_mm } => {
                 let (cz, landing, face) =
                     ctx.probe(*x, *y, *z, false).ok_or(format!("Keine Unterseite unter ({x}, {y})"))?;
-                if !try_push(set, &ctx, [*x, *y, cz], landing, face, Source::Manual) {
+                if !try_push(set, &ctx, [*x, *y, cz], landing, face, actor.source()) {
                     return Err(format!("Stütze bei ({x}, {y}) nicht möglich (Landung auf Modell verboten oder Spalt < 1 mm)"));
                 }
                 let s = set.supports.last_mut().unwrap();
+                s.locked = lock;
                 if let Some(t) = tip_diameter_mm {
                     s.tip_diameter_mm = *t;
                 }
@@ -463,14 +397,12 @@ pub fn apply_edits(model: &Mesh, set: &mut SupportSet, ops: &[EditOp], cosmetic:
                 }
             }
             EditOp::Remove { id } => {
-                let n = set.supports.len();
-                set.supports.retain(|s| s.id != *id);
-                if n == set.supports.len() {
+                if set.remove(*id).is_none() {
                     return Err(format!("Stütze {id} existiert nicht"));
                 }
             }
             EditOp::RemoveInRadius { x, y, z, radius_mm } => {
-                set.supports.retain(|s| {
+                set.retain(|s| {
                     let dx = s.contact[0] - x;
                     let dy = s.contact[1] - y;
                     let dz = z.map(|z| s.contact[2] - z).unwrap_or(0.0);
@@ -482,18 +414,25 @@ pub fn apply_edits(model: &Mesh, set: &mut SupportSet, ops: &[EditOp], cosmetic:
                 let (cz, landing, face) =
                     ctx.probe(*x, *y, *z, false).ok_or(format!("Keine Unterseite unter ({x}, {y})"))?;
                 let old = set.supports.remove(i);
+                let next = set.next_id;
                 if !try_push(set, &ctx, [*x, *y, cz], landing, face, old.source) {
                     set.supports.insert(i, old);
                     return Err("Neue Position nicht stützbar".into());
                 }
-                let s = set.supports.last_mut().unwrap();
+                // gleiche ID und Stelle in der Liste, Maße/Gruppe bleiben
+                let mut s = set.supports.pop().unwrap();
+                set.next_id = next;
                 s.id = old.id;
                 s.tip_diameter_mm = old.tip_diameter_mm;
                 s.shaft_diameter_mm = old.shaft_diameter_mm;
-                set.next_id -= 1;
+                s.base_diameter_mm = old.base_diameter_mm;
+                s.group = old.group;
+                s.locked = old.locked || lock;
+                set.supports.insert(i, s);
             }
             EditOp::SetSize { ids, tip_diameter_mm, shaft_diameter_mm } => {
                 for s in set.supports.iter_mut().filter(|s| ids.contains(&s.id)) {
+                    s.locked |= lock;
                     if let Some(t) = tip_diameter_mm {
                         s.tip_diameter_mm = *t;
                     }
@@ -506,8 +445,14 @@ pub fn apply_edits(model: &Mesh, set: &mut SupportSet, ops: &[EditOp], cosmetic:
                 let passes = set.params.island_passes;
                 fix_islands(set, &ctx, passes, 0);
             }
+            EditOp::SetLocked { ids, locked } => {
+                for s in set.supports.iter_mut().filter(|s| ids.contains(&s.id)) {
+                    s.locked = *locked;
+                }
+            }
         }
     }
+    set.rev += 1;
     Ok(report(&m, set, 0))
 }
 
@@ -528,7 +473,7 @@ mod tests {
         assert!((50..=90).contains(&r.count), "{}", r.count);
         assert_eq!(r.on_model, 0);
         assert!(r.raft_size_mm.is_some());
-        let (model, sup) = print_meshes(&tm::cube().oriented([0.0; 3]).0, &set);
+        let (model, sup) = print_scene(&tm::cube().oriented([0.0; 3]).0, &set);
         assert!((model.bounds().min[2] - 6.0).abs() < 1e-4);
         assert!(sup.bounds().min[2].abs() < 1e-4);
     }
@@ -555,21 +500,22 @@ mod tests {
         let m = tm::cube();
         let (mut set, r0) = run_gen(&m, [0.0; 3]);
         let first = set.supports[0].id;
-        let r = apply_edits(&m, &mut set, &[EditOp::Remove { id: first }], &Cosmetic::default()).unwrap();
+        let r = apply_edits(&m, &mut set, &[EditOp::Remove { id: first }], &Cosmetic::default(), Actor::Assistant).unwrap();
         assert_eq!(r.count, r0.count - 1);
         let r = apply_edits(
             &m,
             &mut set,
             &[EditOp::Add { x: 0.0, y: 0.0, z: None, tip_diameter_mm: Some(0.5), shaft_diameter_mm: None }],
             &Cosmetic::default(),
+            Actor::Assistant,
         )
         .unwrap();
         assert_eq!(r.count, r0.count);
-        assert!(apply_edits(&m, &mut set, &[EditOp::Remove { id: 9999 }], &Cosmetic::default()).is_err());
-        let r = apply_edits(&m, &mut set, &[EditOp::RemoveInRadius { x: 0.0, y: 0.0, z: None, radius_mm: 100.0 }], &Cosmetic::default()).unwrap();
+        assert!(apply_edits(&m, &mut set, &[EditOp::Remove { id: 9999 }], &Cosmetic::default(), Actor::Assistant).is_err());
+        let r = apply_edits(&m, &mut set, &[EditOp::RemoveInRadius { x: 0.0, y: 0.0, z: None, radius_mm: 100.0 }], &Cosmetic::default(), Actor::Assistant).unwrap();
         assert_eq!(r.count, 0);
         assert!(!r.unsupported_islands.is_empty());
-        let r = apply_edits(&m, &mut set, &[EditOp::SupportIslands], &Cosmetic::default()).unwrap();
+        let r = apply_edits(&m, &mut set, &[EditOp::SupportIslands], &Cosmetic::default(), Actor::Assistant).unwrap();
         assert!(r.unsupported_islands.is_empty() && r.count >= 1);
     }
 }
