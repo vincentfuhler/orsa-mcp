@@ -14,7 +14,21 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_orsa-mcp"))
+        Self::start_with(Command::new(env!("CARGO_BIN_EXE_orsa-mcp")))
+    }
+
+    /// Mit eigenem ORSA-Konfigurationsordner (Auswahl `mslicer-ai/current.toml`), ohne Live-Kanal.
+    fn start_with_config(dir: &std::path::Path) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_orsa-mcp"));
+        cmd.env("ORSA_CONFIG_DIR", dir).env_remove("MSLICER_CONFIG_DIR");
+        for v in ["ORSA_LIVE", "MSLICER_LIVE"] {
+            cmd.env_remove(v);
+        }
+        Self::start_with(cmd)
+    }
+
+    fn start_with(mut cmd: Command) -> Self {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -101,6 +115,7 @@ fn tools_listed() {
             "load_from_mslicer",
             "load_mesh",
             "mslicer_models",
+            "mslicer_printers",
             "mslicer_resins",
             "mslicer_visible_faces",
             "pick_visible_faces",
@@ -177,4 +192,94 @@ fn supports_edit_render_slice() {
 
     let (err, _) = c.call("slice", json!({"profile": "elegoo-saturn-4-ultra-16k", "out": dir.join("x.ctb")}));
     assert!(err, "falsche Endung");
+}
+
+/// ORSA-Konfiguration mit Platzhalter-Harz und `current.toml` (kleines Panel: schnell).
+fn orsa_config(name: &str, extra: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("mslicer_mcp_e2e_cfg_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("resins")).unwrap();
+    std::fs::create_dir_all(dir.join("mslicer-ai")).unwrap();
+    std::fs::write(dir.join("resins/test.toml"), include_str!("../../../profiles/resin-placeholder.toml")).unwrap();
+    std::fs::write(
+        dir.join("mslicer-ai/current.toml"),
+        format!(
+            "printer_name = \"Testdrucker\"\nresolution_px = [1620, 2560]\nbuild_volume_mm = [82.62, 130.56, 160.0]\nresin = \"test\"\n{extra}"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+fn text(c: &Value) -> &str {
+    c["text"].as_str().unwrap_or_default()
+}
+
+/// Ausgabeformat aus der ORSA-Auswahl: ohne `output_format` (ältere ORSA) wie bisher .goo, ohne
+/// Hinweis; live_view status zeigt den Drucker.
+#[test]
+fn slice_format_fallback_goo() {
+    let dir = testdata();
+    let cfg = orsa_config("fallback", "");
+    let mut c = Client::start_with_config(&cfg);
+    let st = c.call_json("live_view", json!({"action": "status"}));
+    assert_eq!(st["printer"], json!({"name": "Testdrucker", "confirmed": null, "format": "goo"}));
+    c.call_json("load_mesh", json!({"path": dir.join("overhang.stl")}));
+    let (err, content) = c.call("slice", json!({"out": cfg.join("a.goo")}));
+    assert!(!err, "{content:?}");
+    assert_eq!(content.len(), 1, "kein Hinweis: {content:?}");
+    let rep: Value = serde_json::from_str(text(&content[0])).unwrap();
+    assert_eq!((rep["format"].as_str(), rep["verified"]["decoded"].as_bool()), (Some("goo"), Some(true)));
+    assert!(rep.get("printer_confirmed").is_none(), "{rep:#}");
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+/// Drucker mit .nanodlp, nicht bestätigt: falsche Endung → klarer Fehler; passende Endung →
+/// Datei im Druckerformat, Hinweis „Drucker nicht bestätigt“ vor dem Report (blockiert nicht).
+#[test]
+fn slice_printer_format_and_unconfirmed_hint() {
+    let dir = testdata();
+    let cfg = orsa_config("nanodlp", "printer_confirmed = false\noutput_format = \"nanodlp\"\n");
+    let mut c = Client::start_with_config(&cfg);
+    let st = c.call_json("live_view", json!({"action": "status"}));
+    assert_eq!(st["printer"], json!({"name": "Testdrucker", "confirmed": false, "format": "nanodlp"}));
+    c.call_json("load_mesh", json!({"path": dir.join("overhang.stl")}));
+    let (err, content) = c.call("slice", json!({"out": cfg.join("a.goo")}));
+    assert!(err && text(&content[0]).contains(".nanodlp"), "{content:?}");
+    let out = cfg.join("a.nanodlp");
+    let (err, content) = c.call("slice", json!({"out": out}));
+    assert!(!err, "{content:?}");
+    assert!(text(&content[0]).starts_with("Drucker nicht bestätigt"), "{content:?}");
+    let rep: Value = serde_json::from_str(text(&content[1])).unwrap();
+    assert_eq!(rep["format"], "nanodlp");
+    assert_eq!(rep["printer"], "Testdrucker");
+    assert_eq!(rep["printer_confirmed"], false);
+    assert!(out.exists());
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+/// Bestätigter Drucker: kein Hinweis; nicht unterstütztes bzw. mehrdeutiges Format → Fehler
+/// statt still .goo.
+#[test]
+fn slice_unsupported_format_errors() {
+    let dir = testdata();
+    for (fmt, want) in [("svg", ".svg"), ("ctb", "v4 oder v5")] {
+        let cfg = orsa_config(fmt, &format!("printer_confirmed = true\noutput_format = \"{fmt}\"\n"));
+        let mut c = Client::start_with_config(&cfg);
+        c.call_json("load_mesh", json!({"path": dir.join("overhang.stl")}));
+        for out in ["a.goo", &format!("a.{fmt}")] {
+            let (err, content) = c.call("slice", json!({"out": cfg.join(out)}));
+            assert!(err && text(&content[0]).contains(want), "{fmt}/{out}: {content:?}");
+            assert!(!cfg.join(out).exists());
+        }
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+    let cfg = orsa_config("confirmed", "printer_confirmed = true\noutput_format = \"goo\"\n");
+    let mut c = Client::start_with_config(&cfg);
+    c.call_json("load_mesh", json!({"path": dir.join("overhang.stl")}));
+    let (err, content) = c.call("slice", json!({"out": cfg.join("a.goo")}));
+    assert!(!err && content.len() == 1, "{content:?}");
+    let rep: Value = serde_json::from_str(text(&content[0])).unwrap();
+    assert_eq!(rep["printer_confirmed"], true);
+    let _ = std::fs::remove_dir_all(&cfg);
 }

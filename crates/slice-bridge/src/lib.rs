@@ -7,7 +7,10 @@ use meshkit::Mesh;
 use mslicer_common::{
     progress::Progress,
     serde::{DynamicSerializer, SliceDeserializer},
-    slice::{ExposureConfig, Height, SliceConfig, SliceMode, SlicedFile, Supersample, format::RasterFormat},
+    slice::{
+        ExposureConfig, Height, SliceConfig, SliceMode, SlicedFile, Supersample,
+        format::{CtbFormat, RasterFormat},
+    },
     units::{Milimeters, MilimetersPerMinute, Seconds},
 };
 use mslicer_slicer::{
@@ -78,13 +81,26 @@ pub fn slice_config(p: &Profile) -> SliceConfig {
     }
 }
 
+/// Format-Schlüssel des Profils (siehe [`profile::FORMATS`]) → mslicer-Format. Nie
+/// `Ctb(Unknown)` – das kann mslicer nicht schreiben.
+pub fn raster_format(key: &str) -> Result<RasterFormat> {
+    Ok(match key {
+        "goo" => RasterFormat::Goo,
+        "ctb" => RasterFormat::Ctb(CtbFormat::Encrypted),
+        "ctb-legacy" => RasterFormat::Ctb(CtbFormat::Legacy),
+        "nanodlp" => RasterFormat::NanoDLP,
+        other => bail!("Format „{other}“ wird vom Slicer nicht unterstützt (unterstützt: {})", profile::FORMATS.join(", ")),
+    })
+}
+
 /// `meshes`: Druck-Rahmen (mm, Plattform z=0, XY relativ zur Plattformmitte nach `offset_mm`).
 pub fn slice(meshes: &[&Mesh], profile: &Profile, offset_mm: [f32; 2], out: &Path, preview: Option<&RgbaImage>) -> Result<SliceReport> {
     let cfg = slice_config(profile);
-    let fmt = RasterFormat::from_extension(&profile.printer.format).context("Format")?;
+    let fmt = raster_format(&profile.printer.format)?;
+    let want = profile::format_extension(&profile.printer.format);
     let ext = out.extension().and_then(|e| e.to_str()).unwrap_or_default();
-    if ext != profile.printer.format {
-        bail!("Ausgabedatei muss .{} heißen (Profil-Format)", profile.printer.format);
+    if !ext.eq_ignore_ascii_case(want) {
+        bail!("Ausgabedatei muss .{want} heißen (Format des Druckers „{}“)", profile.printer.name);
     }
     let res = profile.printer.resolution_px;
     let vol = profile.printer.build_volume_mm;
@@ -154,8 +170,10 @@ pub fn slice(meshes: &[&Mesh], profile: &Profile, offset_mm: [f32; 2], out: &Pat
     let print_time = cfg.print_time(n_layers);
 
     let mut file = export_raster(&Progress::new(), &cfg, layers, voxels, fmt);
-    if let Some(p) = preview {
-        file.set_preview(p);
+    // ctb braucht ein Vorschaubild (sonst Division durch null in mslicer): ohne eigenes ein leeres
+    match preview {
+        Some(p) => file.set_preview(p),
+        None => file.set_preview(&RgbaImage::new(64, 64)),
     }
     let mut ser = DynamicSerializer::new();
     file.serialize(&mut ser, &Progress::new());
@@ -163,8 +181,11 @@ pub fn slice(meshes: &[&Mesh], profile: &Profile, offset_mm: [f32; 2], out: &Pat
     std::fs::write(out, &bytes).with_context(|| format!("Schreiben {}", out.display()))?;
 
     let verified = verify(out, &profile.printer.format)?;
-    if verified.decoded_layers as u32 != n_layers {
+    if verified.decoded && verified.decoded_layers as u32 != n_layers {
         bail!("Rücklesen: {} statt {} Schichten", verified.decoded_layers, n_layers);
+    }
+    if !verified.decoded {
+        warnings.push(format!("Rücklese-Prüfung gibt es nur für .goo – .{want} nicht dekodiert"));
     }
     if let Some(k) = verified.first_empty_layer {
         warnings.push(format!("Leere Schicht {k} im Stapel – Teil würde zerfallen"));
@@ -224,5 +245,29 @@ mod tests {
         assert!((r.max_layer_area_mm2 - 400.0).abs() < 2.0, "{}", r.max_layer_area_mm2);
         assert!((r.resin_ml - 8.0).abs() < 0.1, "{}", r.resin_ml);
         assert!(slice(&[&m], &p, [100.0, 0.0], &out, None).is_err(), "außerhalb der Plattform");
+    }
+
+    /// Andere Formate des Druckers: .ctb (v5/v4) und .nanodlp werden geschrieben (ohne
+    /// Rücklese-Prüfung), die Endung muss passen; Unbekanntes ist ein Fehler.
+    #[test]
+    fn slice_cube_other_formats() {
+        let mut p = Profile::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../../profiles/elegoo-saturn-4-ultra-16k.toml")).unwrap();
+        // kleineres Panel: schneller
+        (p.printer.resolution_px, p.printer.build_volume_mm) = ([1620, 2560], [82.62, 130.56, 160.0]);
+        let (m, _) = testmodels::cube().oriented([0.0; 3]);
+        let dir = std::env::temp_dir().join(format!("slice_bridge_formats_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (format, ext) in [("ctb", "ctb"), ("ctb-legacy", "ctb"), ("nanodlp", "nanodlp")] {
+            p.printer.format = format.into();
+            let out = dir.join(format!("cube_{format}.{ext}"));
+            let r = slice(&[&m], &p, [0.0, 0.0], &out, None).unwrap();
+            assert_eq!((r.format.as_str(), r.layers), (format, 400));
+            assert!(!r.verified.decoded && r.warnings.iter().any(|w| w.contains("nur für .goo")), "{r:?}");
+            assert!(std::fs::metadata(&out).unwrap().len() > 0);
+            let e = slice(&[&m], &p, [0.0, 0.0], &dir.join("x.goo"), None).unwrap_err().to_string();
+            assert!(e.contains(&format!(".{ext}")), "{e}");
+        }
+        assert!(raster_format("svg").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

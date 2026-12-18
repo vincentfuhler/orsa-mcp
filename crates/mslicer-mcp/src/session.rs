@@ -599,9 +599,9 @@ zuerst load_from_mslicer"
         Ok(())
     }
 
-    pub fn slice(&self, profile: &str, out: &str, offset_mm: Option<[f32; 2]>) -> Result<SliceReport> {
+    pub fn slice(&self, profile: &str, out: &str, offset_mm: Option<[f32; 2]>) -> Result<SliceResult> {
         self.check_applied(None)?;
-        let (prof, notes) = load_profile_with_notes(profile)?;
+        let (prof, notes, current) = load_profile_with_notes(profile)?;
         let model = self.mesh()?;
         let (oriented, _) = model.oriented(self.rotation);
         let out = PathBuf::from(out);
@@ -638,7 +638,7 @@ zuerst load_from_mslicer"
         if prof.exposure.source.to_lowercase().contains("platzhalter") {
             rep.warnings.push("Belichtungswerte sind Platzhalter – vor echtem Druck für das Harz kalibrieren".into());
         }
-        Ok(rep)
+        Ok(SliceResult { report: rep, printer_confirmed: current.and_then(|c| c.printer_confirmed) })
     }
 }
 
@@ -865,13 +865,59 @@ pub fn side_label(n: &V3) -> &'static str {
     }
 }
 
-/// `mslicer` bzw. `orsa` (Standard) = aktuelle Auswahl in der ORSA-GUI (Drucker + Harzprofil).
-pub fn load_profile_with_notes(name_or_path: &str) -> Result<(Profile, Vec<String>)> {
+/// Ergebnis von [`Session::slice`]: Report des Slicers, dazu ob der Drucker in ORSA bestätigt ist
+/// (nur bei der ORSA-Auswahl als Profil; `None` auch bei älteren ORSA-Versionen).
+#[derive(Clone, Debug, Serialize)]
+pub struct SliceResult {
+    #[serde(flatten)]
+    pub report: SliceReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub printer_confirmed: Option<bool>,
+}
+
+impl std::ops::Deref for SliceResult {
+    type Target = SliceReport;
+    fn deref(&self) -> &SliceReport {
+        &self.report
+    }
+}
+
+/// Gewählter Drucker laut ORSA (`current.toml`) für Statusberichte.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct PrinterState {
+    pub name: String,
+    /// Bewusst gewählt bzw. bestätigt; `None`: ORSA-Version ohne Druckerwahl.
+    pub confirmed: Option<bool>,
+    /// Dateiendung, die der Drucker annimmt (fehlt sie: goo).
+    pub format: String,
+}
+
+impl From<&profile::Current> for PrinterState {
+    fn from(c: &profile::Current) -> Self {
+        let format = c.output_format.as_deref().map(|f| f.trim().trim_start_matches('.')).filter(|f| !f.is_empty());
+        Self {
+            name: c.printer_name.clone(),
+            confirmed: c.printer_confirmed,
+            format: format.unwrap_or(profile::FALLBACK_FORMAT).to_ascii_lowercase(),
+        }
+    }
+}
+
+/// Drucker aus der ORSA-Auswahl, falls lesbar.
+pub fn orsa_printer() -> Option<PrinterState> {
+    profile::Current::load(&profile::config_dir()?).ok().map(|c| PrinterState::from(&c))
+}
+
+/// `mslicer` bzw. `orsa` (Standard) = aktuelle Auswahl in der ORSA-GUI (Drucker + Harzprofil,
+/// Ausgabeformat des Druckers); dann auch die gelesene Auswahl.
+pub fn load_profile_with_notes(name_or_path: &str) -> Result<(Profile, Vec<String>, Option<profile::Current>)> {
     if name_or_path == "mslicer" || name_or_path.eq_ignore_ascii_case("orsa") {
         let dir = profile::config_dir().ok_or_else(|| anyhow!("ORSA-Konfigurationsordner unbekannt"))?;
-        return profile::from_mslicer_selection(&dir);
+        let current = profile::Current::load(&dir)?;
+        let (p, notes) = profile::from_current(&dir, &current)?;
+        return Ok((p, notes, Some(current)));
     }
-    Ok((load_profile(name_or_path)?, Vec::new()))
+    Ok((load_profile(name_or_path)?, Vec::new(), None))
 }
 
 pub fn load_profile(name_or_path: &str) -> Result<Profile> {

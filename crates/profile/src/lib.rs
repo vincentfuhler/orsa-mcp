@@ -21,7 +21,8 @@ pub struct Printer {
     pub name: String,
     /// Herkunft der Druckerdaten (Pflicht).
     pub source: String,
-    /// Ausgabeformat: "goo" | "ctb" | "nanodlp"
+    /// Ausgabeformat (Schlüssel wie in ORSAs Druckerliste): "goo" | "ctb" (v5, verschlüsselt) |
+    /// "ctb-legacy" (v4) | "nanodlp"
     pub format: String,
     pub resolution_px: [u32; 2],
     /// Belichtbare Fläche X×Y und max. Bauhöhe Z in mm.
@@ -89,8 +90,8 @@ impl Profile {
         if self.printer.source.trim().is_empty() || self.exposure.source.trim().is_empty() {
             bail!("`source` darf nicht leer sein");
         }
-        if !["goo", "ctb", "nanodlp"].contains(&self.printer.format.as_str()) {
-            bail!("Unbekanntes Format {}", self.printer.format);
+        if !FORMATS.contains(&self.printer.format.as_str()) {
+            bail!("Unbekanntes Format „{}“ (unterstützt: {})", self.printer.format, FORMATS.join(", "));
         }
         if let Some(c) = self.printer.pixel_size_um_claimed {
             let p = self.printer.pixel_size_mm();
@@ -110,6 +111,20 @@ impl Profile {
             bail!("Schichthöhe {} mm unplausibel", e.layer_height_mm);
         }
         Ok(())
+    }
+}
+
+/// Ausgabeformate, die der Slicer schreiben kann (Schlüssel wie in ORSAs Druckerliste).
+pub const FORMATS: [&str; 4] = ["goo", "ctb", "ctb-legacy", "nanodlp"];
+
+/// Format, wenn ORSA keins meldet (ältere Versionen ohne Druckerwahl): wie bisher .goo.
+pub const FALLBACK_FORMAT: &str = "goo";
+
+/// Dateiendung zu einem Format-Schlüssel (`ctb-legacy` → `ctb`).
+pub fn format_extension(format: &str) -> &str {
+    match format {
+        "ctb-legacy" => "ctb",
+        f => f,
     }
 }
 
@@ -150,6 +165,50 @@ pub struct Current {
     pub resin: Option<String>,
     #[serde(default)]
     pub modified: bool,
+    /// Drucker vom Nutzer bewusst gewählt bzw. bestätigt (`None`: ältere ORSA-Version ohne
+    /// Druckerwahl).
+    #[serde(default)]
+    pub printer_confirmed: Option<bool>,
+    /// Format, das der Drucker annimmt (ORSA meldet die Dateiendung: `goo`, `ctb`, `nanodlp`).
+    #[serde(default)]
+    pub output_format: Option<String>,
+}
+
+impl Current {
+    /// `<ORSA-config>/mslicer-ai/current.toml` lesen.
+    pub fn load(config_dir: &Path) -> Result<Self> {
+        let path = config_dir.join("mslicer-ai").join("current.toml");
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("Keine Auswahl aus ORSA gefunden ({})", path.display()))?;
+        toml::from_str(&text).context("current.toml ungültig")
+    }
+
+    /// Ausgabeformat des gewählten Druckers als Schlüssel aus [`FORMATS`]; fehlt es oder ist es
+    /// leer: [`FALLBACK_FORMAT`]. Nicht unterstützte Formate sind ein Fehler (nie still .goo).
+    pub fn format(&self) -> Result<String> {
+        let raw = self.output_format.as_deref().map(str::trim).unwrap_or_default();
+        let f = raw.trim_start_matches('.').to_ascii_lowercase();
+        if f.is_empty() {
+            return Ok(FALLBACK_FORMAT.into());
+        }
+        // ORSA meldet nur die Dateiendung – bei .ctb fehlt die Version (v4 bzw. v5); raten wäre
+        // eine Datei, die der Drucker womöglich ablehnt.
+        if f == "ctb" {
+            bail!(
+                "Drucker „{}“ in ORSA verlangt .ctb, ORSA meldet aber nicht, ob v4 oder v5 – \
+                 orsa-mcp kann dafür noch nicht slicen; bitte in ORSA selbst slicen",
+                self.printer_name
+            );
+        }
+        if !FORMATS.contains(&f.as_str()) {
+            bail!(
+                "Drucker „{}“ in ORSA verlangt das Format .{f} – das kann orsa-mcp nicht schreiben (unterstützt: {})",
+                self.printer_name,
+                FORMATS.join(", ")
+            );
+        }
+        Ok(f)
+    }
 }
 
 /// Name des Konfigurationsordners der ORSA-GUI unter dem Systemordner (macOS:
@@ -206,10 +265,12 @@ impl Resin {
 
 /// Profil aus der aktuellen ORSA-Auswahl (Drucker + Harzprofil). Liefert zusätzlich Hinweise.
 pub fn from_mslicer_selection(config_dir: &Path) -> Result<(Profile, Vec<String>)> {
-    let current_path = config_dir.join("mslicer-ai").join("current.toml");
-    let text = std::fs::read_to_string(&current_path)
-        .with_context(|| format!("Keine Auswahl aus ORSA gefunden ({})", current_path.display()))?;
-    let cur: Current = toml::from_str(&text).context("current.toml ungültig")?;
+    from_current(config_dir, &Current::load(config_dir)?)
+}
+
+/// Wie [`from_mslicer_selection`] mit bereits gelesener Auswahl.
+pub fn from_current(config_dir: &Path, cur: &Current) -> Result<(Profile, Vec<String>)> {
+    let format = cur.format()?;
     let stem = cur.resin.clone().context("In ORSA ist kein Harzprofil gewählt")?;
     let resin = Resin::load(config_dir.join("resins").join(format!("{stem}.toml")))?;
     let mut notes = Vec::new();
@@ -223,7 +284,7 @@ pub fn from_mslicer_selection(config_dir: &Path) -> Result<(Profile, Vec<String>
         printer: Printer {
             name: cur.printer_name.clone(),
             source: "Auswahl in ORSA (current.toml)".into(),
-            format: "goo".into(),
+            format,
             resolution_px: cur.resolution_px,
             build_volume_mm: cur.build_volume_mm,
             pixel_size_um_claimed: None,
@@ -277,6 +338,28 @@ mod tests {
         assert_eq!(p.printer.resolution_px, [15120, 6230]);
         assert!((p.exposure.exposure_s - 2.5).abs() < 1e-6);
         assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(p.printer.format, "goo", "ohne output_format: .goo");
+    }
+
+    /// `output_format` aus current.toml: übernommen; fehlt/leer → goo; nicht unterstützt bzw.
+    /// mehrdeutig (.ctb ohne Version) → klarer Fehler statt stillem .goo.
+    #[test]
+    fn output_format_from_current() {
+        let base = "printer_name = \"P\"\nresolution_px = [100, 100]\nbuild_volume_mm = [10.0, 10.0, 10.0]\n";
+        let cur = |extra: &str| toml::from_str::<Current>(&format!("{base}{extra}")).unwrap();
+        let c = cur("");
+        assert_eq!((c.format().unwrap().as_str(), c.printer_confirmed), ("goo", None));
+        assert_eq!(cur("output_format = \"\"\n").format().unwrap(), "goo");
+        assert_eq!(cur("output_format = \"nanodlp\"\n").format().unwrap(), "nanodlp");
+        assert_eq!(cur("output_format = \".GOO\"\n").format().unwrap(), "goo");
+        assert_eq!(cur("output_format = \"ctb-legacy\"\n").format().unwrap(), "ctb-legacy");
+        let e = cur("output_format = \"svg\"\n").format().unwrap_err().to_string();
+        assert!(e.contains(".svg") && e.contains("unterstützt"), "{e}");
+        let e = cur("output_format = \"ctb\"\n").format().unwrap_err().to_string();
+        assert!(e.contains("v4 oder v5"), "{e}");
+        let c = cur("printer_confirmed = false\noutput_format = \"goo\"\n");
+        assert_eq!(c.printer_confirmed, Some(false));
+        assert_eq!(format_extension("ctb-legacy"), "ctb");
     }
 
     #[test]

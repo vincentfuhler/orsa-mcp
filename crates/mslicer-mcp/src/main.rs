@@ -108,10 +108,17 @@ struct SelectResinArgs {
 enum ChoiceOption {
     /// Knopftext, z. B. "Ja" oder "Oben"
     Text(String),
-    /// Knopf mit Aktion: `select_resin` = Harz-`id` aus `mslicer_resins`; ORSA setzt das Harz
-    /// beim Klick selbst. `action`: "apply_hole_preview" (ORSA bohrt die Loch-Vorschau) bzw.
-    /// "discard_hole_preview" (verwirft sie).
-    Detailed { label: String, select_resin: Option<String>, action: Option<String> },
+    /// Knopf mit Aktion (höchstens eine je Knopf): `select_resin` = Harz-`id` aus
+    /// `mslicer_resins`, `select_printer` = Druckername aus `mslicer_printers` – ORSA setzt Harz
+    /// bzw. Drucker beim Klick selbst. `action`: "apply_hole_preview" (ORSA bohrt die
+    /// Loch-Vorschau), "discard_hole_preview" (verwirft sie), "choose_printer" (öffnet ORSAs
+    /// Druckerauswahl, z. B. für „Anderer …“).
+    Detailed {
+        label: String,
+        select_resin: Option<String>,
+        select_printer: Option<String>,
+        action: Option<String>,
+    },
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -272,7 +279,8 @@ struct SliceArgs {
     /// "orsa" bzw. "mslicer" (Standard): aktuelle Auswahl in der ORSA-GUI (Drucker + Harzprofil) – dieselben
     /// Werte, die der Nutzer sieht. Alternativ eingebauter Name (elegoo-saturn-4-ultra-16k) oder Pfad.
     profile: Option<String>,
-    /// Ausgabedatei, Endung muss zum Profilformat passen (.goo).
+    /// Ausgabedatei; Endung muss zum Format des Druckers passen (printer.format aus mslicer_models,
+    /// z. B. .goo, .nanodlp; ohne Angabe .goo).
     out: String,
     /// Verschiebung auf der Plattform in mm [x, y] (Standard: Mitte).
     offset_mm: Option<[f32; 2]>,
@@ -428,6 +436,13 @@ fn mslicer_name(name: Option<String>, s: &Session) -> Option<String> {
         .or_else(|| s.mslicer.as_ref().map(|m| m.name.clone()))
 }
 
+/// Aktionen ohne Wert, die ORSA beim Klick auf eine Antwortoption selbst ausführt.
+const CHOICE_ACTIONS: [&str; 3] = ["apply_hole_preview", "discard_hole_preview", "choose_printer"];
+
+/// Hinweis im slice-Ergebnis, wenn der Drucker in ORSA nicht bestätigt ist (blockiert nicht).
+const PRINTER_UNCONFIRMED_HINT: &str =
+    "Drucker nicht bestätigt – vor dem Slicen per ask_choice bestätigen lassen (select_printer / choose_printer)";
+
 /// `tip`-Befehl für `ask_choice`.
 fn choice_tip(a: AskChoiceArgs) -> anyhow::Result<Value> {
     let question = a.question.trim();
@@ -435,23 +450,37 @@ fn choice_tip(a: AskChoiceArgs) -> anyhow::Result<Value> {
     anyhow::ensure!((2..=6).contains(&a.options.len()), "2–6 Optionen angeben");
     let mut options = Vec::new();
     for o in a.options {
-        let (label, resin, action) = match o {
-            ChoiceOption::Text(t) => (t, None, None),
-            ChoiceOption::Detailed { label, select_resin, action } => (label, select_resin, action),
+        let (label, resin, printer, action) = match o {
+            ChoiceOption::Text(t) => (t, None, None, None),
+            ChoiceOption::Detailed { label, select_resin, select_printer, action } => {
+                (label, select_resin, select_printer, action)
+            }
         };
         let label = label.trim().to_owned();
         anyhow::ensure!(!label.is_empty(), "leere Option");
-        let action = action.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty());
-        if let Some(a) = &action {
-            anyhow::ensure!(
-                ["apply_hole_preview", "discard_hole_preview"].contains(&a.as_str()),
-                "unbekannte action „{a}“ (apply_hole_preview, discard_hole_preview)"
-            );
+        let given = |v: Option<String>| v.map(|x| x.trim().to_owned()).filter(|x| !x.is_empty());
+        let mut actions = Vec::new();
+        if let Some(r) = given(resin) {
+            actions.push(json!({"select_resin": r}));
         }
-        options.push(match (resin.filter(|r| !r.trim().is_empty()), action) {
-            (Some(r), _) => json!({"label": label, "action": {"select_resin": r}}),
-            (None, Some(a)) => json!({"label": label, "action": a}),
-            (None, None) => json!(label),
+        if let Some(p) = given(printer) {
+            actions.push(json!({"select_printer": p}));
+        }
+        if let Some(a) = given(action) {
+            anyhow::ensure!(
+                CHOICE_ACTIONS.contains(&a.as_str()),
+                "unbekannte action „{a}“ ({})",
+                CHOICE_ACTIONS.join(", ")
+            );
+            actions.push(json!(a));
+        }
+        anyhow::ensure!(
+            actions.len() <= 1,
+            "Option „{label}“: höchstens eine Aktion (select_resin, select_printer oder action)"
+        );
+        options.push(match actions.pop() {
+            Some(action) => json!({"label": label, "action": action}),
+            None => json!(label),
         });
     }
     let mut text = a.details.unwrap_or_default().trim().to_owned();
@@ -553,9 +582,19 @@ load_from_mslicer übernimmt vorhandene Sichtflächen automatisch.")]
     }
 
     #[tool(description = "Welche Modelle in ORSA geöffnet sind: Name, Dreiecke, ausgewählt, Größe (mm), Herkunft \
-(file, project, unsaved, assistant = eigene Live-Ansicht). Für load_from_mslicer(name), wenn mehrere offen sind.")]
+(file, project, unsaved, assistant = eigene Live-Ansicht). Für load_from_mslicer(name), wenn mehrere offen sind. \
+Dazu der gewählte Drucker (`printer`: name, confirmed, validated, resolution_px, size_mm, pixel_um, format); \
+confirmed:false = Nutzer hat ihn nicht bewusst gewählt.")]
     async fn mslicer_models(&self) -> Result<CallToolResult, McpError> {
         json(self.ask_mslicer(json!({"cmd": "list_models"})).await)
+    }
+
+    #[tool(description = "Drucker in ORSA (nur lesen): der gewählte (`printer`: name, confirmed, validated, \
+resolution_px, size_mm, pixel_um, format), eigene (`own`) und Vorlagen (`presets`, geprüfte zuerst, mit format). \
+Vor einer Drucker-Rückfrage per ask_choice (Optionen mit select_printer = name, dazu \"Anderer …\" mit \
+action:\"choose_printer\").")]
+    async fn mslicer_printers(&self) -> Result<CallToolResult, McpError> {
+        json(self.ask_mslicer(json!({"cmd": "list_printers"})).await)
     }
 
     #[tool(description = "Harzprofile in ORSA (id, Name, Kalibrierstatus, Schichthöhe, Belichtung) und das \
@@ -572,7 +611,9 @@ selbst; dann nicht erneut aufrufen.")]
     }
 
     #[tool(description = "Rückfrage mit festen Antworten als Knöpfe in ORSA stellen (statt Text wie „wähle unter …“). \
-Für Harz: Optionen mit select_resin (id aus mslicer_resins) plus \"Wie in ORSA eingestellt\". Richtungen in \
+Für Harz: Optionen mit select_resin (id aus mslicer_resins) plus \"Wie in ORSA eingestellt\". Für den Drucker: \
+Optionen mit select_printer (name aus mslicer_printers) plus {label:\"Anderer …\", action:\"choose_printer\"} \
+(öffnet ORSAs Druckerauswahl) – ORSA setzt Harz bzw. Drucker beim Klick selbst. Höchstens eine Aktion je Option. Richtungen in \
 Alltagsbegriffen (oben, unten, vorne, …). Kehrt sofort zurück: danach den Zug OHNE weiteren Text beenden – die Antwort \
 kommt als nächste Chat-Nachricht. Im Text nicht auf die Position der Frage verweisen (kein „oben“/„unten“).")]
     async fn ask_choice(&self, Parameters(a): Parameters<AskChoiceArgs>) -> Result<CallToolResult, McpError> {
@@ -815,8 +856,11 @@ magenta, Stützen/Raft grün, Inseln rote Punkte, Plattformgitter 5 mm).")]
         noted(Ok(CallToolResult::success(content)), note)
     }
 
-    #[tool(description = "Modell (+ Stützen/Raft, falls vorhanden) mit ORSA zu .goo slicen, Datei zurücklesen und prüfen. \
-Verweigert, solange ungestützte Inseln existieren.")]
+    #[tool(description = "Modell (+ Stützen/Raft, falls vorhanden) mit ORSA slicen – im Format des in ORSA gewählten \
+Druckers (printer.format aus mslicer_models: .goo, .nanodlp; ohne Angabe .goo) –, .goo zurücklesen und prüfen. \
+Endung von `out` muss zum Format passen; ein nicht unterstütztes Format ist ein Fehler. Verweigert, solange \
+ungestützte Inseln existieren. Ist der Drucker nicht bestätigt (`printer_confirmed: false`), steht ein Hinweis davor: \
+dann per ask_choice bestätigen lassen.")]
     async fn slice(&self, Parameters(a): Parameters<SliceArgs>) -> Result<CallToolResult, McpError> {
         json_noted(
             self.with_sync("slice", move |s| s.slice(a.profile.as_deref().unwrap_or("mslicer"), &a.out, a.offset_mm), |_, r| Push {
@@ -825,12 +869,22 @@ Verweigert, solange ungestützte Inseln existieren.")]
                 sliced: Some(r.output.clone().into()),
                 cards: false,
             })
-            .await,
+            .await
+            .map(|(r, note)| {
+                // nicht blockieren: Claude soll den Drucker danach bestätigen lassen
+                let hint = (r.printer_confirmed == Some(false)).then(|| PRINTER_UNCONFIRMED_HINT.to_owned());
+                let note = match (note, hint) {
+                    (Some(n), Some(h)) => Some(format!("{h}\n{n}")),
+                    (n, h) => h.or(n),
+                };
+                (r, note)
+            }),
         )
     }
 
     #[tool(description = "Live-Ansicht in der ORSA-GUI steuern: action \"open\" (Standard; startet ORSA mit --live, \
-falls nötig), \"close\" oder \"status\". Danach erscheint jeder Schritt (Modell, Rotation, Stützen, Inseln, Slice-Ergebnis) \
+falls nötig), \"close\" oder \"status\". Ergebnis enthält den in ORSA gewählten Drucker (`printer`: name, \
+confirmed, format; null ohne ORSA-Auswahl). Danach erscheint jeder Schritt (Modell, Rotation, Stützen, Inseln, Slice-Ergebnis) \
 live im ORSA-Fenster, inkl. Protokoll unten rechts.")]
     async fn live_view(&self, Parameters(a): Parameters<LiveArgs>) -> Result<CallToolResult, McpError> {
         let action = a.action.unwrap_or_else(|| "open".into());
@@ -864,7 +918,12 @@ live im ORSA-Fenster, inkl. Protokoll unten rechts.")]
         .await
         .map_err(|e| McpError::internal_error(e.to_string(), None))?
         .map_err(err);
-        json(r)
+        // Drucker laut ORSA-Auswahl (current.toml) – auch ohne Verbindung
+        json(r.map(|st| {
+            let mut v = serde_json::to_value(st).unwrap_or(Value::Null);
+            v["printer"] = json!(session::orsa_printer());
+            v
+        }))
     }
 }
 
@@ -962,6 +1021,40 @@ mod tests {
         assert_eq!(plain["text"], "");
     }
 
+    /// Drucker-Rückfrage: `select_printer` (Name) und `choose_printer` (öffnet ORSAs Auswahl)
+    /// gehen wie select_resin als Aktion an ORSA; leerer Name = Text-Option; mehrere Aktionen je
+    /// Option bzw. unbekannte Aktionen sind Fehler.
+    #[test]
+    fn choice_tip_printer_actions() {
+        let cmd = choice_tip(args(json!({
+            "question": "Welcher Drucker?",
+            "options": [
+                {"label": "Saturn 4 Ultra 16K", "select_printer": " Elegoo Saturn 4 Ultra 16K "},
+                {"label": "Anderer …", "action": "choose_printer"},
+                {"label": "Wie eingestellt", "select_printer": " "},
+            ],
+            "tab": "slice",
+        })))
+        .unwrap();
+        assert_eq!(
+            cmd["options"],
+            json!([
+                {"label": "Saturn 4 Ultra 16K", "action": {"select_printer": "Elegoo Saturn 4 Ultra 16K"}},
+                {"label": "Anderer …", "action": "choose_printer"},
+                "Wie eingestellt",
+            ])
+        );
+        let two = json!({"question": "x", "options": [{"label": "a", "select_printer": "P", "action": "choose_printer"}, "b"]});
+        let e = choice_tip(args(two)).unwrap_err().to_string();
+        assert!(e.contains("höchstens eine Aktion"), "{e}");
+        let two = json!({"question": "x", "options": [{"label": "a", "select_printer": "P", "select_resin": "r"}, "b"]});
+        assert!(choice_tip(args(two)).is_err());
+        let e = choice_tip(args(json!({"question": "x", "options": [{"label": "a", "action": "select_printer"}, "b"]})))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("choose_printer"), "{e}");
+    }
+
     /// load_from_mslicer: export_model über den Live-Kanal, dann wie load_mesh; ask_choice schickt
     /// einen tip und kehrt sofort zurück.
     #[tokio::test]
@@ -1003,6 +1096,21 @@ mod tests {
             .find(|c| c["cmd"] == "tip")
             .expect("tip");
         assert_eq!(tip["options"], json!(["Oben", "Vorne"]));
+
+        let r = server
+            .ask_choice(Parameters(args(json!({"question": "Drucker?", "options": [
+                {"label": "Mars 2 Pro", "select_printer": "Elegoo Mars 2 Pro"}, {"label": "Anderer …", "action": "choose_printer"}]}))))
+            .await
+            .unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        let tip = std::iter::from_fn(|| rx.recv_timeout(std::time::Duration::from_secs(2)).ok())
+            .find(|c| c["cmd"] == "tip")
+            .expect("tip");
+        assert_eq!(tip["options"][0]["action"], json!({"select_printer": "Elegoo Mars 2 Pro"}));
+        assert_eq!(tip["options"][1]["action"], "choose_printer");
+        let r = server.mslicer_printers().await.unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        assert!(std::iter::from_fn(|| rx.recv_timeout(std::time::Duration::from_secs(2)).ok()).any(|c| c["cmd"] == "list_printers"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
