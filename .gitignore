@@ -2,3 +2,6 @@
 /out
 /testdata/*.stl
 *.goo
+
+# ORSA-Chat: angehängte Dateien (Datenblätter, Fotos)
+/uploads/

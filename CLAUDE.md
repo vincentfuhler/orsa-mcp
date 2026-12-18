@@ -47,6 +47,7 @@ Löcher (Ablauf/Belüftung): `suggest_holes` schlägt Ort, Richtung und Ø vor (
 Bericht dann: was geprüft, welche Kennzahl blockiert, 1–2 konkrete Optionen mit Empfehlung.
 
 ## Konventionen
+- Vorschauen: Bevor du den Nutzer bittest, eine Vorschau zu übernehmen oder zu verwerfen, `mslicer_models` → `preview` prüfen. Ist sie schon `applied`/`discarded`, das bestätigen statt erneut aufzufordern (der Nutzer kann klicken, während du arbeitest).
 - Koordinaten in mm, **Analyse-Rahmen**: rotiertes Modell, XY zentriert, tiefster Punkt z = 0. Insel-`anchor_mm` und Stützen-`contact` sind direkt in `edit_supports` verwendbar.
 - Rotation Euler-Grad `[x, y, z]`, R = Rz·Ry·Rx (wie mslicer).
 - Profile: Harzprofile liegen als TOML in `~/Library/Application Support/ORSA/resins/` (gemeinsam mit der App; Fallback `…/mslicer/resins/`). Claude legt Profile nur auf ausdrückliche Bitte an bzw. ändert sie (`save_resin`, nie direkt in die Dateien schreiben).
