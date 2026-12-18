@@ -1,6 +1,6 @@
 # CLAUDE.md – Rolle von Claude im ORSA-Workflow
 
-Antworte auf Deutsch, knapp, Code > Text, Trade-offs nennen, dann Empfehlung.
+Antworte in der Sprache des Nutzers (Deutsch oder Englisch, siehe `prompts/chat.md`, „Sprache“), knapp, Code > Text, Trade-offs nennen, dann Empfehlung.
 
 ## Rolle
 Die Engine (MCP-Server `orsa`) ist der **Autopilot**: Geometrie, Stützen, Kennzahlen – deterministisch.
