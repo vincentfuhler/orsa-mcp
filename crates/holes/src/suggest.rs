@@ -14,11 +14,15 @@
 //!   durch die Wand, rundum genug Material (Mindestwandabstand), keine Kanäle durch dicke Wände.
 
 use analyze::{Analysis, AnalysisParams, Cosmetic, PocketKind, PocketSite};
-use meshkit::{Mesh, V3, rays::{LineHit, LineIndex}};
+use meshkit::{Mesh, V3, rays::LineIndex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{Frame, Hole, HolePurpose, OVERSHOOT_MM, side_label};
+use crate::{
+    Frame, Hole, HolePurpose, OVERSHOOT_MM,
+    ray::{RING_SAMPLES, flagged, ring_basis, ring_offset, solid_intervals},
+    side_label,
+};
 
 /// Ab diesen Werten schlagen wir Löcher vor (wie „Handeln“ in CLAUDE.md bzw. Gelb der
 /// Risikokarte): Saugnapf ≥ 10 mm², Harzfalle ≥ 100 mm³, Hohlraum ≥ 50 mm³.
@@ -30,9 +34,9 @@ pub const DEFAULT_DIAMETER_MM: f32 = 3.0;
 /// Material rund um das Loch (Mindestwandabstand), mm.
 const EDGE_MARGIN_MM: f32 = 0.6;
 /// Dickere Wände nicht durchbohren (Kanal statt Loch), mm.
-const MAX_WALL_MM: f32 = 8.0;
+pub(crate) const MAX_WALL_MM: f32 = 8.0;
 /// Freier Raum hinter der Öffnung, mm (das Harz muss abfließen können).
-const CLEAR_MM: f32 = OVERSHOOT_MM + 2.0;
+pub(crate) const CLEAR_MM: f32 = OVERSHOOT_MM + 2.0;
 
 /// Bezug eines Vorschlags zur Mulde der Analyse.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -190,24 +194,6 @@ fn r(x: f32, f: f32) -> f32 {
     (x * f).round() / f
 }
 
-/// Feste Abschnitte entlang einer Geraden (t aufsteigend; `None`, wenn die Schnitte nicht
-/// sauber wechseln, z. B. bei Treffern genau auf Kanten).
-fn solid_intervals(hits: &[LineHit]) -> Option<Vec<(f32, f32, u32)>> {
-    let mut out = Vec::new();
-    let mut start: Option<f32> = None;
-    for h in hits {
-        match (h.entering, start) {
-            (true, None) => start = Some(h.t),
-            (false, Some(a)) => {
-                out.push((a, h.t, h.face));
-                start = None;
-            }
-            _ => return None,
-        }
-    }
-    start.is_none().then_some(out)
-}
-
 /// Gleichmäßig verteilte Richtungen (Fibonacci-Kugel) plus die sechs Achsen.
 fn directions() -> Vec<V3> {
     let n = 320;
@@ -226,7 +212,7 @@ fn directions() -> Vec<V3> {
 
 impl Ctx<'_> {
     fn cosmetic(&self, face: u32) -> bool {
-        self.cos.get(face as usize).copied().unwrap_or(false)
+        flagged(&self.cos, face)
     }
 
     /// Bester Ort für ein Loch mit Radius `r` von einem der Mulden-Punkte aus (bevorzugte
@@ -281,13 +267,10 @@ impl Ctx<'_> {
         let h_back = iv[..w].last().map_or(f32::INFINITY, |&(_, b, _)| -b);
         let back = (0.45 * h_back).min(1.0);
         // Ring um das Loch: rundum genau eine Wand, Öffnung nicht über einer Sichtfläche
-        let helper = if d.z.abs() < 0.9 { V3::z() } else { V3::x() };
-        let u = helper.cross(&d).normalize();
-        let v = d.cross(&u);
+        let basis = ring_basis(d);
         let ring = r + EDGE_MARGIN_MM;
-        for k in 0..8 {
-            let a = k as f32 * std::f32::consts::TAU / 8.0;
-            let q = p + (u * a.cos() + v * a.sin()) * ring;
+        for k in 0..RING_SAMPLES {
+            let q = p + ring_offset(basis, ring, k);
             let ivq = solid_intervals(&self.idx.hits(q, d))?;
             let ahead: Vec<(f32, f32, u32)> = ivq.iter().copied().filter(|&(_, b, _)| b > -back).collect();
             let [(_, b, face), rest @ ..] = ahead.as_slice() else { return None };

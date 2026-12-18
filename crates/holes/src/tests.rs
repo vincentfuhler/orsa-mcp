@@ -174,3 +174,142 @@ fn preview_effects_cup_down() {
     let e = eff.iter().find(|e| e.kind == PocketKind::ResinTrap).expect("Harzfalle");
     assert!(!e.fixed() && e.result_text.ends_with("– Loch zu klein?"), "{e:?}");
 }
+
+/// Wie ORSA beim Hover: Strahl von `from` in Richtung `dir` auf das Modell in Drucklage `rot`;
+/// erster Treffer als Ort und Flächennormale im Analyse-Rahmen.
+fn pick(m: &Mesh, rot: [f32; 3], from: V3, dir: V3) -> (V3, V3) {
+    let (o, _) = m.oriented(rot);
+    let idx = meshkit::rays::LineIndex::new(&o);
+    let h = idx.hits(from, dir).into_iter().find(|h| h.t > 0.0).expect("Treffer");
+    (from + dir.normalize() * h.t, o.normal(h.face as usize))
+}
+
+/// Klick auf den Becherboden (dahinter das offene Innere): Loch durch den Boden, Tiefe =
+/// Bodenstärke + Überstand; gebohrt verschwindet der Saugnapf. Modellrahmen-Variante gleich.
+#[test]
+fn hole_at_cup_bottom() {
+    let m = tm::cup();
+    let (p, n) = pick(&m, [0.0; 3], V3::new(0.4, 0.3, -5.0), V3::z());
+    let spot = hole_at(&m, [0.0; 3], p, n, 3.0, &Cosmetic::default()).unwrap();
+    let h = &spot.hole;
+    assert!((h.depth_mm - 3.0).abs() < 0.05 && (spot.wall_mm - 2.0).abs() < 0.05, "{spot:?}");
+    assert_eq!((h.purpose, spot.side.as_str(), h.diameter_mm), (HolePurpose::Vent, "unten", 3.0));
+    assert!((V3::from(h.dir) - V3::z()).norm() < 1e-4 && h.at_mm[2].abs() < 1e-3, "{h:?}");
+    let probe = HoleProbe::new(&m, [0.0; 3], &Cosmetic::default());
+    let f = probe.frame();
+    let same = probe.hole_at_model(f.to_model(p), f.r.inverse() * n, 3.0).unwrap();
+    assert!((V3::from(same.hole.at_mm) - V3::from(h.at_mm)).norm() < 1e-4);
+    // auf der Platte gedruckt: Öffnung zugedeckt
+    let on_plate = HoleProbe::new(&m, [0.0; 3], &Cosmetic::default()).on_plate(true);
+    assert_eq!(on_plate.hole_at(p, n, 3.0), Err(HoleReject::Blocked));
+    let out = drill(&m, &[Hole { id: 1, ..h.clone() }]).unwrap();
+    assert!(analysis(&out, [0.0; 3]).suction_cups.is_empty());
+    // kopfüber: Boden oben, Ablauf
+    let rot = [180.0, 0.0, 0.0];
+    let (p, n) = pick(&m, rot, V3::new(0.4, 0.3, 50.0), -V3::z());
+    let spot = hole_at(&m, rot, p, n, 3.0, &Cosmetic::default()).unwrap();
+    assert_eq!((spot.hole.purpose, spot.side.as_str()), (HolePurpose::Drain, "oben"));
+    assert!((spot.hole.depth_mm - 3.0).abs() < 0.05, "{spot:?}");
+}
+
+/// Klick oben auf den Becherrand (Wand 2 mm): der Zylinder liefe längs in der Wand – abgelehnt,
+/// auch mit kleinstem Durchmesser.
+#[test]
+fn hole_at_cup_rim_rejected() {
+    let m = tm::cup();
+    let (p, n) = pick(&m, [0.0; 3], V3::new(11.0, 0.3, 30.0), -V3::z());
+    assert!(n.z > 0.99 && (p.z - 20.0).abs() < 1e-3, "{p:?} {n:?}");
+    for d in [1.5, 3.0, 8.0] {
+        let r = hole_at(&m, [0.0; 3], p, n, d, &Cosmetic::default());
+        assert_eq!(r, Err(HoleReject::RimTooNarrow), "Ø {d}");
+    }
+    assert!(HoleReject::RimTooNarrow.text().contains("zu wenig Wand"));
+}
+
+/// Klick auf die Außenwand: Loch quer durch die Wand ins Innere (Ende im Hohlraum); zu großer
+/// Durchmesser nahe dem Rand abgelehnt; zu kleiner ebenso; nicht auf der Fläche ebenso.
+#[test]
+fn hole_at_cup_side_wall() {
+    let m = tm::cup();
+    let (p, n) = pick(&m, [0.0; 3], V3::new(30.0, 0.5, 10.0), -V3::x());
+    let spot = hole_at(&m, [0.0; 3], p, n, 3.0, &Cosmetic::default()).unwrap();
+    let h = &spot.hole;
+    assert!((spot.wall_mm - 2.0).abs() < 0.1 && (h.depth_mm - spot.wall_mm - OVERSHOOT_MM).abs() < 1e-4, "{spot:?}");
+    assert_eq!(spot.side, "rechts");
+    let end = V3::from(h.at_mm) + V3::from(h.dir) * h.depth_mm;
+    assert!(end.xy().norm() < 10.0 && end.xy().norm() > 8.0, "Ende im Inneren: {end:?}");
+    let out = drill(&m, &[Hole { id: 1, ..h.clone() }]).unwrap();
+    let removed = m.volume() - out.volume();
+    assert!(removed > 0.8 * section(h) * 2.0 && removed < 1.3 * section(h) * 2.0, "{removed}");
+    // nahe dem Rand: Ø 3 passt, Ø 8 nicht
+    let (p, n) = pick(&m, [0.0; 3], V3::new(30.0, 0.5, 16.0), -V3::x());
+    assert!(hole_at(&m, [0.0; 3], p, n, 3.0, &Cosmetic::default()).is_ok());
+    assert_eq!(hole_at(&m, [0.0; 3], p, n, 8.0, &Cosmetic::default()), Err(HoleReject::RimTooNarrow));
+    // Durchmesser begrenzt bzw. zu klein
+    let big = hole_at(&m, [0.0; 3], V3::new(0.4, 0.3, 0.0), -V3::z(), 20.0, &Cosmetic::default()).unwrap();
+    assert_eq!(big.hole.diameter_mm, *DIAMETER_RANGE.end());
+    assert_eq!(hole_at(&m, [0.0; 3], p, n, 1.0, &Cosmetic::default()), Err(HoleReject::TooSmall));
+    // Punkt in der Luft bzw. Normale nach innen
+    assert_eq!(hole_at(&m, [0.0; 3], p + n * 2.0, n, 3.0, &Cosmetic::default()), Err(HoleReject::NotOnSurface));
+    assert_eq!(hole_at(&m, [0.0; 3], p, -n, 3.0, &Cosmetic::default()), Err(HoleReject::NotOnSurface));
+}
+
+/// Volles Material (Würfel 20 mm, Analyse-Rahmen XY-zentriert): keine Mulde erreichbar – Wand zu dick. Spalt direkt hinter
+/// der Wand: kein Hohlraum.
+#[test]
+fn hole_at_thick_or_no_cavity() {
+    let m = tm::cube();
+    let (p, n) = pick(&m, [0.0; 3], V3::new(0.3, 0.2, 50.0), -V3::z());
+    assert_eq!(hole_at(&m, [0.0; 3], p, n, 3.0, &Cosmetic::default()), Err(HoleReject::TooLong));
+    // zwei Platten (2 mm) mit 1 mm Spalt: hinter der ersten Wand kein Raum zum Abfließen
+    let mut m = meshkit::primitives::cuboid(V3::zeros(), V3::new(20.0, 20.0, 2.0));
+    m.append(&meshkit::primitives::cuboid(V3::new(0.0, 0.0, 3.0), V3::new(20.0, 20.0, 5.0)));
+    let (p, n) = pick(&m, [0.0; 3], V3::new(0.3, 0.2, -5.0), V3::z());
+    assert_eq!(hole_at(&m, [0.0; 3], p, n, 3.0, &Cosmetic::default()), Err(HoleReject::NoCavity));
+}
+
+/// Sichtflächen: Öffnung auf der Sichtfläche abgelehnt; daneben (Seitenwand) erlaubt, aber nicht,
+/// wenn der Ring um die Öffnung auf die Sichtfläche reicht.
+#[test]
+fn hole_at_cosmetic_rejected() {
+    let m = tm::cup();
+    let cosmetic = Cosmetic { cones: vec![NormalCone { dir: [0.0, 0.0, -1.0], angle_deg: 30.0 }], faces: vec![] };
+    let (p, n) = pick(&m, [0.0; 3], V3::new(0.4, 0.3, -5.0), V3::z());
+    assert_eq!(hole_at(&m, [0.0; 3], p, n, 3.0, &cosmetic), Err(HoleReject::Cosmetic));
+    let (p, n) = pick(&m, [0.0; 3], V3::new(30.0, 0.5, 10.0), -V3::x());
+    assert!(hole_at(&m, [0.0; 3], p, n, 3.0, &cosmetic).is_ok());
+    // Seitenwand als Sichtfläche (Kegel +X): Öffnung dort abgelehnt
+    let side = Cosmetic { cones: vec![NormalCone { dir: [1.0, 0.0, 0.0], angle_deg: 20.0 }], faces: vec![] };
+    assert_eq!(hole_at(&m, [0.0; 3], p, n, 3.0, &side), Err(HoleReject::Cosmetic));
+    // nur ein Nachbardreieck markiert: der Ring reicht hinein
+    let probe = HoleProbe::new(&m, [0.0; 3], &Cosmetic::default());
+    let (o, _) = m.oriented([0.0; 3]);
+    let idx = meshkit::rays::LineIndex::new(&o);
+    let up = p + V3::z() * 2.5;
+    let face = idx.hits(up + n * 5.0, -n).into_iter().find(|h| h.entering).unwrap().face;
+    let one = Cosmetic { cones: vec![], faces: vec![face] };
+    assert!(probe.hole_at(p, n, 3.0).is_ok());
+    assert_eq!(hole_at(&m, [0.0; 3], p, n, 3.0, &one), Err(HoleReject::Cosmetic));
+}
+
+/// Hover-tauglich: Index einmal bauen, dann je Abfrage wenige Strahlen (Kugel ~130k Dreiecke).
+#[test]
+fn hole_probe_is_fast() {
+    let m = meshkit::primitives::sphere(V3::new(0.0, 0.0, 30.0), 30.0, 360);
+    let t0 = std::time::Instant::now();
+    let probe = HoleProbe::new(&m, [10.0, 0.0, 0.0], &Cosmetic::default());
+    let build = t0.elapsed();
+    let (o, _) = m.oriented([10.0, 0.0, 0.0]);
+    let idx = meshkit::rays::LineIndex::new(&o);
+    let from = V3::new(3.1, 2.7, 100.0);
+    let h = idx.hits(from, -V3::z()).into_iter().rev().find(|h| h.entering).unwrap();
+    let (p, n) = (from - V3::z() * h.t, o.normal(h.face as usize));
+    let t1 = std::time::Instant::now();
+    let n_q = 100;
+    for _ in 0..n_q {
+        assert_eq!(probe.hole_at(p, n, 3.0), Err(HoleReject::TooLong));
+    }
+    let per = t1.elapsed() / n_q;
+    eprintln!("{} Dreiecke: Index {build:?}, je Abfrage {per:?}", m.faces.len());
+    assert!(per < std::time::Duration::from_millis(5), "{per:?}");
+}

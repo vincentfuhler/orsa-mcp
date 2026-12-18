@@ -4,14 +4,18 @@
 //! Löcher gehören zum Modell (Modellrahmen = Koordinaten des Netzes, wie geladen) als
 //! Parameterliste ([`Hole`]); das gebohrte Netz wird aus Original plus Löchern abgeleitet, damit
 //! sich Löcher wieder entfernen lassen. Vorschläge stehen im Analyse-Rahmen (rotiertes Modell,
-//! XY-Mitte der Hülle = 0, tiefster Punkt z = 0) – [`Frame`] rechnet um.
+//! XY-Mitte der Hülle = 0, tiefster Punkt z = 0) – [`Frame`] rechnet um. Ein Loch an frei
+//! gewähltem Ort prüft und baut [`HoleProbe`] (Werkzeug „Loch setzen“).
 
 mod drill;
 pub(crate) mod effects;
+mod probe;
+mod ray;
 mod suggest;
 
 pub use drill::{drill, drill_mapped, NEW_FACE};
 pub use effects::{ZoneEffect, preview_effects, zone_effects};
+pub use probe::{HoleProbe, HoleReject, HoleSpot, hole_at};
 pub use suggest::{DEFAULT_DIAMETER_MM, HoleSuggestion, HoleZone, suggest_holes};
 
 use meshkit::{Mesh, V3};

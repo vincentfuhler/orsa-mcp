@@ -92,6 +92,24 @@ pub struct LineHit {
 /// Bounding-Volume-Hierarchie über die Dreiecke für Geraden beliebiger Richtung.
 pub struct LineIndex<'a> {
     mesh: &'a Mesh,
+    bvh: LineBvh,
+}
+
+impl<'a> LineIndex<'a> {
+    pub fn new(mesh: &'a Mesh) -> Self {
+        Self { mesh, bvh: LineBvh::new(mesh) }
+    }
+
+    /// Alle Schnitte der Geraden `origin + t · dir` (beide Richtungen) aufsteigend nach `t`;
+    /// Doppeltreffer auf gemeinsamen Kanten zusammengefasst.
+    pub fn hits(&self, origin: V3, dir: V3) -> Vec<LineHit> {
+        self.bvh.hits(self.mesh, origin, dir)
+    }
+}
+
+/// Wie [`LineIndex`], aber ohne geliehenes Netz: zum Zwischenspeichern neben einem eigenen Netz
+/// (Abfragen mit genau dem Netz, über das gebaut wurde).
+pub struct LineBvh {
     nodes: Vec<Node>,
     order: Vec<u32>,
 }
@@ -104,8 +122,8 @@ struct Node {
     count: u32,
 }
 
-impl<'a> LineIndex<'a> {
-    pub fn new(mesh: &'a Mesh) -> Self {
+impl LineBvh {
+    pub fn new(mesh: &Mesh) -> Self {
         let n = mesh.faces.len();
         let boxes: Vec<(V3, V3, V3)> = (0..n)
             .map(|i| {
@@ -147,16 +165,15 @@ impl<'a> LineIndex<'a> {
             stack.push((left, lo, mid));
             stack.push((left + 1, mid, hi));
         }
-        Self { mesh, nodes, order }
+        Self { nodes, order }
     }
 
-    /// Alle Schnitte der Geraden `origin + t · dir` (beide Richtungen) aufsteigend nach `t`;
-    /// Doppeltreffer auf gemeinsamen Kanten zusammengefasst.
-    pub fn hits(&self, origin: V3, dir: V3) -> Vec<LineHit> {
+    /// Wie [`LineIndex::hits`]; `mesh` muss das Netz sein, über das gebaut wurde (sonst leer).
+    pub fn hits(&self, mesh: &Mesh, origin: V3, dir: V3) -> Vec<LineHit> {
         let d = dir.normalize();
         let inv = V3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
         let mut out = Vec::new();
-        if self.mesh.faces.is_empty() {
+        if mesh.faces.is_empty() || mesh.faces.len() != self.order.len() {
             return out;
         }
         let mut stack = vec![0usize];
@@ -167,7 +184,7 @@ impl<'a> LineIndex<'a> {
             }
             if n.count > 0 {
                 for &f in &self.order[n.first as usize..(n.first + n.count) as usize] {
-                    let [a, b, c] = self.mesh.tri(f as usize);
+                    let [a, b, c] = mesh.tri(f as usize);
                     if let Some(t) = line_tri(origin, d, a, b, c) {
                         let nrm = (b - a).cross(&(c - a));
                         out.push(LineHit { t, face: f, entering: nrm.dot(&d) < 0.0 });
