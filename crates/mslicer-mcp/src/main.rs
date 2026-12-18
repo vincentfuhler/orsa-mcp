@@ -3,6 +3,7 @@
 
 mod cards;
 mod live;
+mod resin;
 mod session;
 
 use analyze::{AnalysisParams, Cosmetic};
@@ -641,6 +642,61 @@ Wahl des Nutzers – sonst ask_choice mit passenden Profilen. Optionen mit selec
 selbst; dann nicht erneut aufrufen.")]
     async fn select_resin(&self, Parameters(a): Parameters<SelectResinArgs>) -> Result<CallToolResult, McpError> {
         json(self.ask_mslicer(json!({"cmd": "select_resin", "name": a.name})).await)
+    }
+
+    #[tool(description = "Harzwerte als eigenes Profil in ORSA speichern (Datei resins/<id>.toml, wie Slicen › Harz). \
+NUR, wenn der Nutzer ausdrücklich bittet, Harzwerte zu speichern oder zu ändern. `source` = Herkunft der Werte \
+(\"Vom Nutzer im Chat angegeben\", URL, \"Belichtungstest vom …\"). Fehlende Werte kommen aus `based_on` (id aus \
+mslicer_resins, auch elegoo-official/…); ohne Basis müssen alle Pflichtwerte angegeben sein. `calibrated` nur bei \
+eigenem Belichtungstest (wird nie geerbt). Bereiche: exposure_s 0,1–60, bottom_exposure_s 1–300, layer_height_mm \
+0,01–0,3. Nie ungefragt überschreiben: existiert das Profil, den Nutzer fragen und erst nach seiner Zustimmung \
+overwrite:true. Das Profil wird gespeichert, aber NICHT gewählt – select_resin nur, wenn der Nutzer es möchte.")]
+    async fn save_resin(&self, Parameters(a): Parameters<resin::SaveResinArgs>) -> Result<CallToolResult, McpError> {
+        let r = self
+            .with_live(
+                "save_resin",
+                move |s, live| {
+                    let base = match a.base_id() {
+                        Some(b) => {
+                            let list = live.request(json!({"cmd": "list_resins"}))?;
+                            let entry = resin::base_entry(&list, b)?;
+                            // volle Werte aus der Profildatei, falls ORSA sie in list_resins nicht nennt
+                            let file = entry["id"]
+                                .as_str()
+                                .and_then(resin::safe_rel_path)
+                                .and_then(|p| Some(profile::config_dir()?.join("resins").join(p)))
+                                .and_then(|p| profile::Resin::load(p).ok())
+                                .and_then(|r| serde_json::to_value(r).ok());
+                            Some(resin::base_values(entry, file))
+                        }
+                        None => None,
+                    };
+                    let r = resin::merge(&a, base.as_ref())?;
+                    resin::validate(&r)?;
+                    let reply = live.request(resin::command(&a, &r)).map_err(|e| {
+                        let msg = format!("{e:#}");
+                        match resin::exists_hint(&msg).filter(|_| a.overwrite != Some(true)) {
+                            Some(h) => anyhow::anyhow!("{msg} – {h}"),
+                            None => e,
+                        }
+                    })?;
+                    let status = resin::status(&r.name, &reply, s.lang);
+                    let path = reply["path"].as_str().map(str::to_owned);
+                    Ok((status, path))
+                },
+                |_, (status, _)| Push::status(status.clone()),
+            )
+            .await;
+        match r {
+            Ok((status, path)) => {
+                let text = match path {
+                    Some(p) => format!("{status} ({p})"),
+                    None => status,
+                };
+                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+            }
+            Err(e) => json::<()>(Err(e)),
+        }
     }
 
     #[tool(description = "Rückfrage mit festen Antworten als Knöpfe in ORSA stellen (statt Text wie „wähle unter …“). \

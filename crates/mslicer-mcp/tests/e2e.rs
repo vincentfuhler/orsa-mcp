@@ -121,6 +121,7 @@ fn tools_listed() {
             "pick_visible_faces",
             "remove_holes",
             "render",
+            "save_resin",
             "select_resin",
             "slice",
             "suggest_holes",
@@ -369,5 +370,115 @@ fn live_texts_follow_ui_language() {
     let de = texts(&rx);
     assert!(de.iter().any(|(k, t)| k == "status" && t.contains(" · unkalibriert")), "{de:#?}");
     assert!(seen(&de, "\"Halt\"") && seen(&de, "\"Lagevorschläge\"") && seen(&de, "\"Netz\""), "{de:#?}");
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+/// save_resin gegen eine Fake-ORSA: anlegen mit Basis (fehlende Werte aus der Profildatei des
+/// Basisprofils), Ablehnung ohne `overwrite` (mit Hinweis auf Rückfrage), Überschreiben mit
+/// `overwrite:true`; Statuszeile in der Oberflächensprache. Ohne Basis und unplausible Werte:
+/// Fehler, bevor etwas an ORSA geht.
+#[test]
+fn save_resin_create_refuse_overwrite() {
+    use std::collections::HashSet;
+    let cfg = orsa_config("save_resin", "");
+    let official = cfg.join("resins/elegoo-official");
+    std::fs::create_dir_all(&official).unwrap();
+    std::fs::write(
+        official.join("standard-grau.toml"),
+        include_str!("../../../profiles/resin-placeholder.toml").replace("bottom_exposure_s = 30.0", "bottom_exposure_s = 35.0"),
+    )
+    .unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        let mut saved: HashSet<String> = HashSet::new();
+        for s in l.incoming().flatten() {
+            let mut w = s.try_clone().unwrap();
+            for line in BufReader::new(s).lines() {
+                let Ok(line) = line else { break };
+                let v: Value = serde_json::from_str(&line).unwrap();
+                let reply = match v["cmd"].as_str().unwrap_or_default() {
+                    "list_resins" => format!(
+                        "ok {}",
+                        json!({"selected": "test", "modified": false, "resins": [
+                            {"id": "elegoo-official/standard-grau", "name": "Elegoo Standard Grau", "source": "Elegoo",
+                             "calibrated": false, "layer_height_mm": 0.05, "exposure_s": 2.5},
+                            {"id": "test", "name": "Platzhalter (unkalibriert)", "calibrated": false}]})
+                    ),
+                    "save_resin" => {
+                        let id = v["id"].as_str().map(str::to_owned).unwrap_or_else(|| {
+                            v["resin"]["name"].as_str().unwrap().to_lowercase().replace(' ', "-")
+                        });
+                        let exists = saved.contains(&id);
+                        if exists && v["overwrite"] != true {
+                            format!("err Harzprofil „{id}“ existiert bereits")
+                        } else {
+                            saved.insert(id.clone());
+                            format!("ok {}", json!({"ok": true, "id": id, "created": !exists, "path": format!("/cfg/resins/{id}.toml")}))
+                        }
+                    }
+                    _ => "ok".into(),
+                };
+                if writeln!(w, "{reply}").is_err() || tx.send(v).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_orsa-mcp"));
+    cmd.env("ORSA_CONFIG_DIR", &cfg).env_remove("MSLICER_CONFIG_DIR");
+    cmd.env("ORSA_LIVE_PORT", port.to_string()).env("ORSA_GUI", cfg.join("keine-gui"));
+    for v in ["ORSA_LIVE", "MSLICER_LIVE", "MSLICER_LIVE_PORT", "MSLICER_GUI"] {
+        cmd.env_remove(v);
+    }
+    let mut c = Client::start_with(cmd);
+    let saves = |rx: &std::sync::mpsc::Receiver<Value>| -> Vec<Value> {
+        std::iter::from_fn(|| rx.recv_timeout(std::time::Duration::from_millis(300)).ok())
+            .filter(|v| v["cmd"] == "save_resin")
+            .collect()
+    };
+
+    // anlegen: Basis aus list_resins + Profildatei, eigene Belichtung
+    let args = json!({"name": "Grau Eigen", "source": "Vom Nutzer im Chat angegeben",
+                      "based_on": "elegoo-official/standard-grau", "exposure_s": 2.1});
+    let (err, content) = c.call("save_resin", args.clone());
+    assert!(!err, "{content:?}");
+    let t = text(&content[0]);
+    assert!(t.contains("angelegt") && t.contains("grau-eigen") && t.contains("nicht ausgewählt"), "{t}");
+    let sent = saves(&rx);
+    assert_eq!(sent.len(), 1);
+    let r = &sent[0]["resin"];
+    assert_eq!((r["exposure_s"].as_f64(), r["bottom_exposure_s"].as_f64()), (Some(2.1f32 as f64), Some(35.0)));
+    assert_eq!((r["name"].as_str(), r["source"].as_str()), (Some("Grau Eigen"), Some("Vom Nutzer im Chat angegeben")));
+    assert_eq!((r["calibrated"].as_bool(), sent[0]["overwrite"].as_bool()), (Some(false), Some(false)));
+    assert!(sent[0].get("id").is_none());
+
+    // nochmal ohne overwrite: ORSA lehnt ab, Hinweis auf Rückfrage
+    let (err, content) = c.call("save_resin", args.clone());
+    assert!(err, "{content:?}");
+    let t = text(&content[0]);
+    assert!(t.contains("existiert bereits") && t.contains("overwrite:true"), "{t}");
+
+    // nach Zustimmung überschreiben – Oberfläche inzwischen englisch
+    let toml = cfg.join("mslicer-ai/current.toml");
+    std::fs::write(&toml, std::fs::read_to_string(&toml).unwrap() + "ui_language = \"en\"\n").unwrap();
+    let mut over = args.clone();
+    over["overwrite"] = json!(true);
+    over["exposure_s"] = json!(2.3);
+    let (err, content) = c.call("save_resin", over);
+    assert!(!err, "{content:?}");
+    let t = text(&content[0]);
+    assert!(t.contains("overwritten") && t.contains("not selected"), "{t}");
+    let sent = saves(&rx);
+    assert_eq!(sent.len(), 2, "abgelehnter und überschreibender Versuch");
+    assert_eq!(sent[1]["overwrite"], true);
+
+    // ohne Basis unvollständig bzw. unplausibel: nichts geht an ORSA
+    let (err, content) = c.call("save_resin", json!({"name": "X", "source": "Chat", "exposure_s": 2.0}));
+    assert!(err && text(&content[0]).contains("density_g_ml"), "{content:?}");
+    let (err, content) = c.call("save_resin", json!({"name": "X", "source": "Chat", "based_on": "test", "exposure_s": 90.0}));
+    assert!(err && text(&content[0]).contains("exposure_s"), "{content:?}");
+    assert!(saves(&rx).is_empty());
     let _ = std::fs::remove_dir_all(&cfg);
 }

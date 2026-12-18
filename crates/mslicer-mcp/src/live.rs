@@ -18,7 +18,7 @@
 //! Fehler der Live-Ansicht brechen nie ein Tool ab – sie landen in `last_error`.
 //!
 //! Anfragen ([`LiveLink::request`]: `list_models`, `export_model`, `supports`, `list_resins`,
-//! `select_resin`, `visible_faces`, `pick_visible_faces`, `set_holes`, Rückfragen per `tip`) gehen auch ohne eingeschaltete Live-Ansicht an eine laufende GUI; die
+//! `select_resin`, `save_resin`, `visible_faces`, `pick_visible_faces`, `set_holes`, Rückfragen per `tip`) gehen auch ohne eingeschaltete Live-Ansicht an eine laufende GUI; die
 //! Antwort `ok <json>` liefert die Nutzlast. Sie starten die GUI nicht.
 
 use anyhow::{Context, Result, anyhow, bail};
