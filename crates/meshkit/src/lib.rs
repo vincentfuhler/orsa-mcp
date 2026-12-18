@@ -1,9 +1,12 @@
 //! Minimaler Dreiecksnetz-Baukasten: STL lesen/schreiben, Primitive, Transformationen,
 //! vertikaler Ray-Index. Bewusst unabhängig von mslicer (Lizenz-Trennung, siehe ARCHITECTURE.md).
 
+pub mod lang;
 pub mod primitives;
 pub mod rays;
 pub mod stl;
+
+pub use lang::Lang;
 
 use nalgebra::{Rotation3, Vector3};
 use schemars::JsonSchema;

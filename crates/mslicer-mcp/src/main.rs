@@ -7,6 +7,7 @@ mod session;
 
 use analyze::{AnalysisParams, Cosmetic};
 use base64::Engine;
+use meshkit::Lang;
 use orient::Constraints;
 use render::View;
 use rmcp::{
@@ -248,17 +249,16 @@ struct RemoveHolesArgs {
 }
 
 /// Statuszeile nach add_holes/remove_holes.
-fn holes_status(c: &session::HoleChange) -> Push {
-    let mut t = format!("{} Loch/Löcher", c.holes.len());
+fn holes_status(c: &session::HoleChange, l: Lang) -> Push {
+    let mut t = format!("{} {}", c.holes.len(), l.pick("Loch/Löcher", "hole(s)"));
     if c.removed_supports > 0 {
-        t.push_str(&format!(", {} Stütze(n) im Loch verworfen", c.removed_supports));
+        t.push_str(&format!(", {} {}", c.removed_supports, l.pick("Stütze(n) im Loch verworfen", "support(s) in the hole removed")));
     }
-    t.push_str(&format!(
-        " – Saugnäpfe {}, Harzfallen {}, Hohlräume {}",
-        c.pockets.suction_cups_mm2.len(),
-        c.pockets.resin_traps_mm3.len(),
-        c.pockets.closed_cavities_mm3.len()
-    ));
+    let (cups, traps, cavities) = (c.pockets.suction_cups_mm2.len(), c.pockets.resin_traps_mm3.len(), c.pockets.closed_cavities_mm3.len());
+    t.push_str(&match l {
+        Lang::De => format!(" – Saugnäpfe {cups}, Harzfallen {traps}, Hohlräume {cavities}"),
+        Lang::En => format!(" – suction cups {cups}, resin traps {traps}, cavities {cavities}"),
+    });
     Push::scene(t)
 }
 
@@ -349,6 +349,8 @@ impl Server {
         tokio::task::spawn_blocking(move || {
             let mut g = st.lock().map_err(|_| anyhow::anyhow!("Sitzung blockiert (Panic in vorherigem Aufruf)"))?;
             let State { s, live } = &mut *g;
+            // Oberflächensprache von ORSA (Wechsel gilt ab dem nächsten Aufruf)
+            s.lang = session::ui_language();
             match f(s, live) {
                 Ok(v) => {
                     let p = push(s, &v);
@@ -373,7 +375,7 @@ impl Server {
                     Ok(v)
                 }
                 Err(e) => {
-                    live.status_line(&format!("{name}: Fehler – {e}"));
+                    live.status_line(&format!("{name}: {} – {e}", s.lang.pick("Fehler", "Error")));
                     Err(e)
                 }
             }
@@ -414,7 +416,12 @@ impl Server {
         let st = self.state.clone();
         tokio::task::spawn_blocking(move || {
             let mut g = st.lock().map_err(|_| anyhow::anyhow!("Sitzung blockiert"))?;
-            g.live.request(cmd)
+            let v = g.live.request(cmd)?;
+            // `list_models` nennt die Oberflächensprache von ORSA
+            if let Some(code) = v.get("ui_language").and_then(Value::as_str) {
+                g.s.lang = Lang::from_code(code);
+            }
+            anyhow::Ok(v)
         })
         .await
         .map_err(|e| McpError::internal_error(e.to_string(), None))?
@@ -423,10 +430,16 @@ impl Server {
 }
 
 /// Statuszeile nach dem Laden eines Modells.
-fn loaded(i: &MeshInfo) -> Push {
+fn loaded(i: &MeshInfo, l: Lang) -> Push {
     let s = i.size_mm;
-    Push::scene(format!("{} Dreiecke, {:.1} × {:.1} × {:.1} mm{}", supportgen::risk::thousands_de(i.triangles as usize), s[0], s[1], s[2],
-        if i.warnings.is_empty() { String::new() } else { format!(" – {} Warnung(en)", i.warnings.len()) }))
+    let warnings = match i.warnings.len() {
+        0 => String::new(),
+        n => format!(" – {n} {}", l.pick("Warnung(en)", "warning(s)")),
+    };
+    Push::scene(match l {
+        Lang::De => format!("{} Dreiecke, {:.1} × {:.1} × {:.1} mm{warnings}", l.int(i.triangles), s[0], s[1], s[2]),
+        Lang::En => format!("{} triangles, {} × {} × {} mm{warnings}", l.int(i.triangles), l.num(s[0], 1), l.num(s[1], 1), l.num(s[2], 1)),
+    })
 }
 
 /// Modellname für Anfragen an ORSA: angegeben, sonst das mit load_from_mslicer geladene.
@@ -443,8 +456,15 @@ const CHOICE_ACTIONS: [&str; 3] = ["apply_hole_preview", "discard_hole_preview",
 const PRINTER_UNCONFIRMED_HINT: &str =
     "Drucker nicht bestätigt – vor dem Slicen per ask_choice bestätigen lassen (select_printer / choose_printer)";
 
-/// `tip`-Befehl für `ask_choice`.
+/// `tip`-Befehl für `ask_choice` (deutsch).
+#[cfg(test)]
 fn choice_tip(a: AskChoiceArgs) -> anyhow::Result<Value> {
+    choice_tip_in(a, Lang::De)
+}
+
+/// `tip`-Befehl für `ask_choice`; Art („Frage“) und Zusatz zum Freitext in `lang`, Frage und
+/// Optionen wie von Claude formuliert.
+fn choice_tip_in(a: AskChoiceArgs, lang: Lang) -> anyhow::Result<Value> {
     let question = a.question.trim();
     anyhow::ensure!(!question.is_empty(), "question fehlt");
     anyhow::ensure!((2..=6).contains(&a.options.len()), "2–6 Optionen angeben");
@@ -488,17 +508,17 @@ fn choice_tip(a: AskChoiceArgs) -> anyhow::Result<Value> {
         if !text.is_empty() {
             text.push(' ');
         }
-        text.push_str("Oder einfach im Chat antworten.");
+        text.push_str(lang.pick("Oder einfach im Chat antworten.", "Or just reply in the chat."));
     }
     let tab = a.tab.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "model".into());
-    Ok(json!({"cmd": "tip", "tab": tab, "title": question, "kind": "Frage", "text": text, "options": options}))
+    Ok(json!({"cmd": "tip", "tab": tab, "title": question, "kind": lang.pick("Frage", "Question"), "text": text, "options": options}))
 }
 
 #[tool_router]
 impl Server {
     #[tool(description = "STL laden (setzt Sitzung zurück). Liefert Maße, Volumen, Wasserdichtheit, Warnungen.")]
     async fn load_mesh(&self, Parameters(a): Parameters<LoadMeshArgs>) -> Result<CallToolResult, McpError> {
-        json(self.with("load_mesh", move |s| s.load_mesh(&a.path, a.scale, a.cosmetic), |_, i| loaded(i)).await)
+        json(self.with("load_mesh", move |s| s.load_mesh(&a.path, a.scale, a.cosmetic), |s, i| loaded(i, s.lang)).await)
     }
 
     #[tool(description = "Das in ORSA geöffnete Modell laden – ERSTER Schritt, wenn der Nutzer von „dem Modell“, \
@@ -519,7 +539,7 @@ zurück). Ergebnis wie load_mesh.")]
                     // dort schon vorhandene Stützen (Menüband) gleich mit übernehmen
                     Ok((info, s.sync_from_orsa(live)))
                 },
-                |_, (i, _)| loaded(i),
+                |s, (i, _)| loaded(i, s.lang),
             )
             .await,
         )
@@ -544,7 +564,14 @@ mslicer_visible_faces aufrufen (übernimmt sie in die Sitzung).")]
                     }
                     live.request(cmd)
                 },
-                |_, v| Push::status(format!("Sichtflächen-Wahl für „{}“ angefragt", v["model"].as_str().unwrap_or("Modell"))),
+                |s, v| {
+                    let l = s.lang;
+                    let model = v["model"].as_str().unwrap_or(l.pick("Modell", "model"));
+                    Push::status(match l {
+                        Lang::De => format!("Sichtflächen-Wahl für „{model}“ angefragt"),
+                        Lang::En => format!("Visible-face selection requested for “{model}”"),
+                    })
+                },
             )
             .await;
         match r {
@@ -572,9 +599,15 @@ load_from_mslicer übernimmt vorhandene Sichtflächen automatisch.")]
                     let v = live.request(cmd)?;
                     Ok(s.apply_visible_faces(&v))
                 },
-                |_, r| {
-                    let state = if r.applied { "übernommen" } else { "nicht übernommen" };
-                    Push::status(format!("{} Sichtfläche(n) aus ORSA {state}", r.regions.len())).with_cards()
+                |s, r| {
+                    let n = r.regions.len();
+                    Push::status(match (s.lang, r.applied) {
+                        (Lang::De, true) => format!("{n} Sichtfläche(n) aus ORSA übernommen"),
+                        (Lang::De, false) => format!("{n} Sichtfläche(n) aus ORSA nicht übernommen"),
+                        (Lang::En, true) => format!("{n} visible face(s) taken over from ORSA"),
+                        (Lang::En, false) => format!("{n} visible face(s) from ORSA not taken over"),
+                    })
+                    .with_cards()
                 },
             )
             .await,
@@ -617,7 +650,7 @@ Optionen mit select_printer (name aus mslicer_printers) plus {label:\"Anderer �
 Alltagsbegriffen (oben, unten, vorne, …). Kehrt sofort zurück: danach den Zug OHNE weiteren Text beenden – die Antwort \
 kommt als nächste Chat-Nachricht. Im Text nicht auf die Position der Frage verweisen (kein „oben“/„unten“).")]
     async fn ask_choice(&self, Parameters(a): Parameters<AskChoiceArgs>) -> Result<CallToolResult, McpError> {
-        let cmd = match choice_tip(a) {
+        let cmd = match choice_tip_in(a, session::ui_language()) {
             Ok(c) => c,
             Err(e) => return json::<()>(Err(err(e))),
         };
@@ -647,13 +680,22 @@ Bei einem Modell aus ORSA erscheint eine neue Rotation dort nur als VORSCHAU (Or
                     s.analyze_with_preview(a.rotation_deg, a.params, a.cosmetic, preview).map(|a| (a, note))
                 },
                 |s, (a, _)| {
-                    let r = a.rotation_deg;
-                    let prefix = if s.preview { "Vorschau " } else { "" };
-                    Push::scene(format!(
-                        "{prefix}{} → Inseln {}, Überhang {:.0} mm², Saugnäpfe {}, Harzfallen {}, Hohlräume {}, max. Abzug {:.0} mm²",
-                        cards::rot(r), a.islands.count, a.overhang.area_mm2, a.suction_cups.len(), a.resin_traps.len(),
-                        a.closed_cavities.len(), a.cross_section.max_peel_area_mm2
-                    ))
+                    let l = s.lang;
+                    let prefix = if s.preview { l.pick("Vorschau ", "Preview ") } else { "" };
+                    let rot = cards::rot_in(a.rotation_deg, l);
+                    let (islands, cups, traps, cavities) =
+                        (a.islands.count, a.suction_cups.len(), a.resin_traps.len(), a.closed_cavities.len());
+                    let (overhang, peel) = (a.overhang.area_mm2, a.cross_section.max_peel_area_mm2);
+                    Push::scene(match l {
+                        Lang::De => format!(
+                            "{prefix}{rot} → Inseln {islands}, Überhang {overhang:.0} mm², Saugnäpfe {cups}, Harzfallen {traps}, Hohlräume {cavities}, max. Abzug {peel:.0} mm²"
+                        ),
+                        Lang::En => format!(
+                            "{prefix}{rot} → islands {islands}, overhang {} mm², suction cups {cups}, resin traps {traps}, cavities {cavities}, max. peel {} mm²",
+                            l.num(overhang, 0),
+                            l.num(peel, 0)
+                        ),
+                    })
                 },
             )
             .await;
@@ -675,12 +717,12 @@ oder ausdrücklich im Text); hat er schon in ORSA geklickt, gleicht es nur die S
     async fn apply_orientation(&self, Parameters(a): Parameters<ApplyOrientationArgs>) -> Result<CallToolResult, McpError> {
         let discard = a.discard.unwrap_or(false);
         json(
-            self.with_live("apply_orientation", move |s, live| s.resolve_preview(live, discard), |_, o| {
-                let r = o.rotation_deg;
+            self.with_live("apply_orientation", move |s, live| s.resolve_preview(live, discard), |s, o| {
+                let (l, r) = (s.lang, cards::rot_in(o.rotation_deg, s.lang));
                 if o.discarded {
-                    Push::status(format!("Vorschau verworfen – Lage {}", cards::rot(r))).with_cards()
+                    Push::status(format!("{} {r}", l.pick("Vorschau verworfen – Lage", "Preview discarded – placement"))).with_cards()
                 } else {
-                    Push::scene(format!("Lage übernommen {}", cards::rot(r)))
+                    Push::scene(format!("{} {r}", l.pick("Lage übernommen", "Placement applied")))
                 }
             })
             .await,
@@ -691,13 +733,17 @@ oder ausdrücklich im Text); hat er schon in ORSA geklickt, gleicht es nur die S
 Ändert die aktuelle Rotation nicht – gewählte Rotation danach an analyze übergeben.")]
     async fn suggest_orientations(&self, Parameters(a): Parameters<SuggestArgs>) -> Result<CallToolResult, McpError> {
         json(
-            self.with("suggest_orientations", move |s| s.suggest(a.n.unwrap_or(5), a.constraints), |_, v| {
+            self.with("suggest_orientations", move |s| s.suggest(a.n.unwrap_or(5), a.constraints), |s, v| {
+                let l = s.lang;
                 let top: Vec<String> = v
                     .iter()
                     .take(3)
-                    .map(|o| format!("#{} {} Score {:.2}", o.rank, cards::rot(o.rotation_deg), o.score))
+                    .map(|o| match l {
+                        Lang::De => format!("#{} {} Score {:.2}", o.rank, cards::rot(o.rotation_deg), o.score),
+                        Lang::En => format!("#{} {} score {}", o.rank, cards::rot_in(o.rotation_deg, l), l.num(o.score, 2)),
+                    })
                     .collect();
-                Push::status(format!("{} Vorschläge – {}", v.len(), top.join(" · "))).with_cards()
+                Push::status(format!("{} {} – {}", v.len(), l.pick("Vorschläge", "suggestions"), top.join(" · "))).with_cards()
             })
             .await,
         )
@@ -710,11 +756,17 @@ Fuß und Raft (je Gruppe) folgen. Report listet Stützen (IDs, Kontakt im Analys
     async fn generate_supports(&self, Parameters(a): Parameters<GenerateArgs>) -> Result<CallToolResult, McpError> {
         // vorher abgleichen: im Menüband gesperrte Stützen bleiben erhalten
         json_noted(
-            self.with_sync("generate_supports", move |s| s.generate_supports(a.rotation_deg, Some(a.support_params()?)), |_, r| {
-                Push::scene(format!(
-                    "{} Stützen ({} auf Modell), offene Inseln {}, längste {:.0} mm",
-                    r.count, r.on_model, r.unsupported_islands.len(), r.max_support_length_mm
-                ))
+            self.with_sync("generate_supports", move |s| s.generate_supports(a.rotation_deg, Some(a.support_params()?)), |s, r| {
+                let (open, longest) = (r.unsupported_islands.len(), r.max_support_length_mm);
+                Push::scene(match s.lang {
+                    Lang::De => format!("{} Stützen ({} auf Modell), offene Inseln {open}, längste {longest:.0} mm", r.count, r.on_model),
+                    Lang::En => format!(
+                        "{} supports ({} on the model), open islands {open}, longest {} mm",
+                        s.lang.int(r.count),
+                        s.lang.int(r.on_model),
+                        s.lang.num(longest, 0)
+                    ),
+                })
             })
             .await,
         )
@@ -728,8 +780,12 @@ Danach automatische Verifikation.")]
     async fn edit_supports(&self, Parameters(a): Parameters<EditArgs>) -> Result<CallToolResult, McpError> {
         let n_ops = a.ops.len();
         json_noted(
-            self.with_sync("edit_supports", move |s| s.edit_supports(&a.ops), move |_, r| {
-                Push::scene(format!("{n_ops} Änderung(en) → {} Stützen, offene Inseln {}", supportgen::risk::thousands_de(r.count as usize), r.unsupported_islands.len()))
+            self.with_sync("edit_supports", move |s| s.edit_supports(&a.ops), move |s, r| {
+                let (l, open) = (s.lang, r.unsupported_islands.len());
+                Push::scene(match l {
+                    Lang::De => format!("{n_ops} Änderung(en) → {} Stützen, offene Inseln {open}", l.int(r.count)),
+                    Lang::En => format!("{n_ops} change(s) → {} supports, open islands {open}", l.int(r.count)),
+                })
             })
             .await,
         )
@@ -745,9 +801,9 @@ neu generieren, sonst ≤ 10 Ops aus `ops`; Gelb nur nennen. Im ORSA-Menüband e
     async fn support_risks(&self, Parameters(a): Parameters<RisksArgs>) -> Result<CallToolResult, McpError> {
         let top = a.top.unwrap_or(5).clamp(1, 20);
         json_noted(
-            self.with_sync("support_risks", |s| s.support_risks(), |_, m| {
-                let n = m.zones.len();
-                Push::status(if n == 0 { m.tag() } else { format!("{} – {n} Zone(n)", m.tag()) })
+            self.with_sync("support_risks", |s| s.support_risks(), |s, m| {
+                let (n, tag) = (m.zones.len(), m.tag_in(s.lang));
+                Push::status(if n == 0 { tag } else { format!("{tag} – {n} {}", s.lang.pick("Zone(n)", "zone(s)")) })
             })
             .await
             .map(|(m, note)| (risks_json(&m, top), note)),
@@ -772,10 +828,11 @@ ORSA bohrt beim Klick selbst. Nie ungefragt add_holes.")]
                     s.sync_from_orsa(live);
                     s.suggest_holes(live, a.preview)
                 },
-                |_, r| {
-                    let mut t = format!("{} Lochvorschlag/-vorschläge", r.suggestions.len());
+                |s, r| {
+                    let l = s.lang;
+                    let mut t = format!("{} {}", r.suggestions.len(), l.pick("Lochvorschlag/-vorschläge", "hole suggestion(s)"));
                     if r.preview_in_orsa {
-                        t.push_str(" als Vorschau");
+                        t.push_str(l.pick(" als Vorschau", " as preview"));
                     }
                     Push::status(t)
                 },
@@ -801,7 +858,7 @@ wird es danach neu geladen: die aktuelle Lage gilt dann als [0, 0, 0].")]
                     let regenerate = a.regenerate_supports.unwrap_or(true);
                     s.add_holes(live, a.holes.as_deref().unwrap_or_default(), a.suggestions.as_deref().unwrap_or_default(), regenerate)
                 },
-                |_, c| holes_status(c),
+                |s, c| holes_status(c, s.lang),
             )
             .await,
         )
@@ -817,7 +874,7 @@ neu abgeleitet. In ORSA ein ⌘Z-Schritt. Danach Analyse und Risikokarte neu.")]
                     s.sync_from_orsa(live);
                     s.remove_holes(live, a.ids.as_deref().unwrap_or_default(), a.all.unwrap_or(false), a.regenerate_supports.unwrap_or(true))
                 },
-                |_, c| holes_status(c),
+                |s, c| holes_status(c, s.lang),
             )
             .await,
         )
@@ -831,9 +888,9 @@ magenta, Stützen/Raft grün, Inseln rote Punkte, Plattformgitter 5 mm).")]
         let size = a.size.unwrap_or(768);
         let save_dir = a.save_dir.clone();
         let (imgs, note) = match self
-            .with_sync("render", move |s| s.render(&views, &overlay, size), |_, imgs| {
+            .with_sync("render", move |s| s.render(&views, &overlay, size), |s, imgs| {
                 let names: Vec<String> = imgs.iter().map(|(v, _)| format!("{v:?}").to_lowercase()).collect();
-                Push::status(format!("Ansichten geprüft: {}", names.join(", ")))
+                Push::status(format!("{}: {}", s.lang.pick("Ansichten geprüft", "Views checked"), names.join(", ")))
             })
             .await
         {
@@ -863,8 +920,17 @@ ungestützte Inseln existieren. Ist der Drucker nicht bestätigt (`printer_confi
 dann per ask_choice bestätigen lassen.")]
     async fn slice(&self, Parameters(a): Parameters<SliceArgs>) -> Result<CallToolResult, McpError> {
         json_noted(
-            self.with_sync("slice", move |s| s.slice(a.profile.as_deref().unwrap_or("mslicer"), &a.out, a.offset_mm), |_, r| Push {
-                status: format!("{} Schichten, {:.0} min, {:.1} ml → {}", supportgen::risk::thousands_de(r.layers as usize), r.print_time_min, r.resin_ml, r.output),
+            self.with_sync("slice", move |s| s.slice(a.profile.as_deref().unwrap_or("mslicer"), &a.out, a.offset_mm), |s, r| Push {
+                status: match s.lang {
+                    Lang::De => format!("{} Schichten, {:.0} min, {:.1} ml → {}", s.lang.int(r.layers), r.print_time_min, r.resin_ml, r.output),
+                    Lang::En => format!(
+                        "{} layers, {} min, {} ml → {}",
+                        s.lang.int(r.layers),
+                        s.lang.num(r.print_time_min, 0),
+                        s.lang.num(r.resin_ml, 1),
+                        r.output
+                    ),
+                },
                 scene: false,
                 sliced: Some(r.output.clone().into()),
                 cards: false,
@@ -892,10 +958,11 @@ live im ORSA-Fenster, inkl. Protokoll unten rechts.")]
         let r = tokio::task::spawn_blocking(move || -> anyhow::Result<live::LiveStatus> {
             let mut g = st.lock().map_err(|_| anyhow::anyhow!("Sitzung blockiert"))?;
             let State { s, live } = &mut *g;
+            s.lang = session::ui_language();
             match action.as_str() {
                 "open" => {
                     live.open()?;
-                    live.status_line("Live-Ansicht geöffnet");
+                    live.status_line(s.lang.pick("Live-Ansicht geöffnet", "Live view opened"));
                     // Stützen aus ORSA kennen, bevor die Szene sie überschreibt
                     s.sync_from_orsa(live);
                     if let Some((title, objs)) = s.live_scene() {
@@ -907,7 +974,7 @@ live im ORSA-Fenster, inkl. Protokoll unten rechts.")]
                     live.card("supports", cards::supports(s));
                 }
                 "close" => {
-                    live.status_line("Live-Ansicht beendet");
+                    live.status_line(s.lang.pick("Live-Ansicht beendet", "Live view closed"));
                     live.close();
                 }
                 "status" => {}

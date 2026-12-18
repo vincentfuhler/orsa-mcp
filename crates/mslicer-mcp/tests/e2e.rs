@@ -283,3 +283,91 @@ fn slice_unsupported_format_errors() {
     assert_eq!(rep["printer_confirmed"], true);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+/// Oberflächensprache aus `current.toml` (`ui_language`): Statuszeilen, Szenentitel, Karten und
+/// Rückfragen an ORSA englisch, ohne deutsche Wörter und Zahlen; ein Wechsel auf Deutsch gilt ab
+/// dem nächsten Werkzeugaufruf (ohne Neustart).
+#[test]
+fn live_texts_follow_ui_language() {
+    use std::io::BufRead;
+    let dir = testdata();
+    let cfg = orsa_config("lang", "ui_language = \"en\"\n");
+    // Fake-ORSA: nimmt jeden Befehl an und merkt ihn sich
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut w = s.try_clone().unwrap();
+            for line in BufReader::new(s).lines() {
+                let Ok(line) = line else { break };
+                let v: Value = serde_json::from_str(&line).unwrap();
+                if writeln!(w, "ok").is_err() || tx.send(v).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_orsa-mcp"));
+    cmd.env("ORSA_CONFIG_DIR", &cfg).env_remove("MSLICER_CONFIG_DIR");
+    cmd.env("ORSA_LIVE", "1").env("ORSA_LIVE_PORT", port.to_string()).env("ORSA_GUI", cfg.join("keine-gui"));
+    for v in ["MSLICER_LIVE", "MSLICER_LIVE_PORT", "MSLICER_GUI"] {
+        cmd.env_remove(v);
+    }
+    let mut c = Client::start_with(cmd);
+    c.call_json("load_mesh", json!({"path": dir.join("cup.stl")}));
+    c.call_json("suggest_orientations", json!({"n": 3}));
+    c.call_json("analyze", json!({"rotation_deg": [180, -45, 180]}));
+    c.call_json("generate_supports", json!({}));
+    c.call_json("edit_supports", json!({"ops": [{"op": "add", "x": 0.0, "y": 0.0}]}));
+    c.call_json("support_risks", json!({}));
+    c.call_json("suggest_holes", json!({}));
+    let (err, _) = c.call("render", json!({"views": ["iso"], "size": 128}));
+    assert!(!err);
+    let (err, _) = c.call("ask_choice", json!({"question": "Tilt or drill?", "options": ["Tilt", "Drill"], "allow_free_text": true}));
+    assert!(!err);
+
+    // gesehene Texte je Befehl
+    let texts = |rx: &std::sync::mpsc::Receiver<Value>| -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        while let Ok(v) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            let cmd = v["cmd"].as_str().unwrap_or_default().to_owned();
+            match cmd.as_str() {
+                "status" => out.push((cmd, v["text"].as_str().unwrap().to_owned())),
+                "scene" => {
+                    out.push((cmd.clone(), v["title"].as_str().unwrap().to_owned()));
+                    for m in v["models"].as_array().into_iter().flatten() {
+                        out.push((cmd.clone(), m["name"].as_str().unwrap_or_default().to_owned()));
+                    }
+                }
+                "card" => out.push((cmd, json!([v["title"], v["blocks"]]).to_string())),
+                "tip" => out.push((cmd, format!("{} {}", v["kind"], v["text"]))),
+                _ => {}
+            }
+        }
+        out
+    };
+    let en = texts(&rx);
+    for kind in ["status", "scene", "card", "tip"] {
+        assert!(en.iter().any(|(k, _)| k == kind), "kein {kind}: {en:#?}");
+    }
+    for (kind, t) in &en {
+        let traces = meshkit::lang::german_traces(t);
+        assert!(traces.is_empty(), "{kind}: {traces:?} in {t}");
+    }
+    let seen = |list: &[(String, String)], s: &str| list.iter().any(|(_, t)| t.contains(s));
+    for s in ["\"Placement suggestions\"", "\"Hold\"", "\"Mesh\"", " · uncalibrated", "supports", "Question", "Or just reply in the chat."] {
+        assert!(seen(&en, s), "{s} fehlt: {en:#?}");
+    }
+
+    // Wechsel auf Deutsch: gilt ab dem nächsten Aufruf
+    let toml = cfg.join("mslicer-ai/current.toml");
+    let text = std::fs::read_to_string(&toml).unwrap().replace("ui_language = \"en\"", "ui_language = \"de\"");
+    std::fs::write(&toml, text).unwrap();
+    c.call_json("support_risks", json!({}));
+    c.call_json("edit_supports", json!({"ops": [{"op": "add", "x": 1.0, "y": 1.0}]}));
+    let de = texts(&rx);
+    assert!(de.iter().any(|(k, t)| k == "status" && t.contains(" · unkalibriert")), "{de:#?}");
+    assert!(seen(&de, "\"Halt\"") && seen(&de, "\"Lagevorschläge\"") && seen(&de, "\"Netz\""), "{de:#?}");
+    let _ = std::fs::remove_dir_all(&cfg);
+}

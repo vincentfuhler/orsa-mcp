@@ -14,7 +14,7 @@ mod ray;
 mod suggest;
 
 pub use drill::{drill, drill_mapped, NEW_FACE};
-pub use effects::{ZoneEffect, preview_effects, zone_effects};
+pub use effects::{ZoneEffect, pocket_name, preview_effects, preview_effects_in, zone_effects, zone_effects_in};
 pub use probe::{HoleProbe, HoleReject, HoleSpot, hole_at};
 pub use suggest::{DEFAULT_DIAMETER_MM, HoleSuggestion, HoleZone, suggest_holes};
 

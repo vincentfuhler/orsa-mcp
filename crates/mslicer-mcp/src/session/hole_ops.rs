@@ -176,7 +176,7 @@ impl Session {
         let new: Vec<Hole> = s.iter().enumerate().map(|(i, h)| h.to_hole(first + i as u32, &frame)).collect();
         let effects = match new.is_empty() {
             true => Vec::new(),
-            false => holes::preview_effects(self.mesh()?, self.rotation, &new, &a, &self.effective_cosmetic())?.0,
+            false => holes::preview_effects_in(self.mesh()?, self.rotation, &new, &a, &self.effective_cosmetic(), self.lang)?.0,
         };
         let linked = self.mslicer.as_ref().and_then(|m| m.id);
         let mut preview_in_orsa = false;
@@ -302,7 +302,7 @@ impl Session {
         }
         // Vorher/Nachher: Der Analyse-Rahmen hängt nur von der Drucklage ab (XY-Mitte, Unterkante),
         // nach dem Neuladen aus ORSA (Lage 0 = dieselbe Drucklage) also derselbe wie vorher
-        let effects = holes::zone_effects(&before, &a, &changed_in_frame);
+        let effects = holes::zone_effects_in(&before, &a, &changed_in_frame, self.lang);
         self.hole_suggestions = None;
         let info_mesh = self.mesh()?.clone();
         if let Some(info) = self.mesh_info.as_mut() {

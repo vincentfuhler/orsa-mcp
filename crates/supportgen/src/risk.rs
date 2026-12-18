@@ -27,7 +27,7 @@ use crate::{EditOp, SupportReport, SupportSet, model_voxel};
 use analyze::components::label;
 use analyze::{Analysis, AnalysisParams, Cosmetic, Pocket};
 use analyze::raster::{Grid, rasterize};
-use meshkit::{Aabb, Mesh, V3, rays::VerticalIndex};
+use meshkit::{Aabb, Lang, Mesh, V3, rays::VerticalIndex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -44,10 +44,19 @@ pub enum Level {
 impl Level {
     /// Anzeige (verspricht keinen Druckerfolg).
     pub fn label_de(self) -> &'static str {
-        match self {
-            Level::Green => "Keine Risiken erkannt",
-            Level::Yellow => "Prüfen",
-            Level::Red => "Kritisch",
+        self.label(Lang::De)
+    }
+
+    /// Anzeige in `lang` (Deutsch wie [`Self::label_de`]; Englisch „No risks found“, „Check“,
+    /// „Critical“).
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Level::Green, Lang::De) => "Keine Risiken erkannt",
+            (Level::Yellow, Lang::De) => "Prüfen",
+            (Level::Red, Lang::De) => "Kritisch",
+            (Level::Green, Lang::En) => "No risks found",
+            (Level::Yellow, Lang::En) => "Check",
+            (Level::Red, Lang::En) => "Critical",
         }
     }
 
@@ -257,6 +266,25 @@ pub struct RiskZone {
     pub fix: Fix,
     /// Fertige Operationen für `edit_supports` (leer, wenn nur Lage/Preset/Nutzer hilft).
     pub ops: Vec<EditOp>,
+    /// Bausteine von `text`/`value_text` für andere Sprachen ([`Self::plain`]); fehlt in
+    /// gelesenen Karten (dann gilt der deutsche Text).
+    #[serde(skip)]
+    #[schemars(skip)]
+    words: Option<Words>,
+}
+
+/// Was die Texte einer Zone außer Art, Stufe, Wert und Ort brauchen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Words {
+    place: Place,
+    /// Anzahl betroffener Stützen.
+    n: usize,
+    /// Zusatzwert (Fläche je Stütze, Länge; Saugnapf: 1 = wird zum Hohlraum).
+    aux: f32,
+    /// Schaft-Ø der ersten Stütze (Schlankheit).
+    shaft_mm: f32,
+    /// Mindest-Halt-Quote in %.
+    q_min: f32,
 }
 
 /// Ergebnis der Prüfung eines `SupportSet`.
@@ -281,8 +309,14 @@ pub struct RiskMap {
 impl RiskMap {
     /// Tag für die Halt-Karte, z. B. „Keine Risiken erkannt · unkalibriert“.
     pub fn tag(&self) -> String {
-        let base = self.level.label_de();
-        if self.calibrated { base.to_owned() } else { format!("{base} · unkalibriert") }
+        self.tag_in(Lang::De)
+    }
+
+    /// Wie [`Self::tag`] in `lang` („No risks found · uncalibrated“); Trenner immer „ · “, vorn
+    /// die Stufe ([`Level::label`]).
+    pub fn tag_in(&self, lang: Lang) -> String {
+        let base = self.level.label(lang);
+        if self.calibrated { base.to_owned() } else { format!("{base} · {}", lang.pick("unkalibriert", "uncalibrated")) }
     }
 
     pub fn top(&self, n: usize) -> &[RiskZone] {
@@ -309,17 +343,26 @@ impl RiskMap {
     /// danach ggf. „Weitere Risiken“ mit der Anzahl. Gemeinsam für die Karte des MCP und die von
     /// ORSA – beide zeigen damit für denselben Stand dieselben Zeilen.
     pub fn summary_de(&self, n: usize) -> Vec<[String; 2]> {
-        self.summary_levels_de(n).into_iter().map(|(_, row)| row).collect()
+        self.summary(n, Lang::De)
+    }
+
+    /// Wie [`Self::summary_de`] in `lang`.
+    pub fn summary(&self, n: usize, lang: Lang) -> Vec<[String; 2]> {
+        self.summary_levels(n, lang).into_iter().map(|(_, row)| row).collect()
     }
 
     /// Wie [`Self::summary_de`], mit der Stufe jeder Risiko-Zeile (Farbe und Ampelpunkt in den
     /// Karten); `None` für die Zeile „Weitere Risiken“.
     pub fn summary_levels_de(&self, n: usize) -> Vec<(Option<Level>, [String; 2])> {
+        self.summary_levels(n, Lang::De)
+    }
+
+    /// Wie [`Self::summary_levels_de`] in `lang` (Texte [`RiskZone::plain`], „More risks“).
+    pub fn summary_levels(&self, n: usize, lang: Lang) -> Vec<(Option<Level>, [String; 2])> {
         let shown = self.shown(n);
-        let mut rows: Vec<(Option<Level>, [String; 2])> =
-            shown.iter().map(|z| (Some(z.level), z.plain_de().map(str::to_owned))).collect();
+        let mut rows: Vec<(Option<Level>, [String; 2])> = shown.iter().map(|z| (Some(z.level), z.plain(lang))).collect();
         if self.zones.len() > shown.len() {
-            rows.push((None, ["Weitere Risiken".to_owned(), thousands_de(self.zones.len() - shown.len())]));
+            rows.push((None, [lang.pick("Weitere Risiken", "More risks").to_owned(), lang.int(self.zones.len() - shown.len())]));
         }
         rows
     }
@@ -334,6 +377,18 @@ impl RiskZone {
     /// `[Text, Wert]` in Alltagssprache, z. B. `["Lange, dünne Stütze hinten links", "28 mm lang, Ø 0,9 mm"]`.
     pub fn plain_de(&self) -> [&str; 2] {
         [&self.text, &self.value_text]
+    }
+
+    /// `[Text, Wert]` in `lang` (Deutsch = [`Self::plain_de`]). Gelesene Karten ohne Bausteine
+    /// bleiben deutsch.
+    pub fn plain(&self, lang: Lang) -> [String; 2] {
+        match (lang, &self.words) {
+            (Lang::En, Some(w)) => {
+                let (a, b) = zone_texts(self.kind, self.level, self.value, self.limit, self.at_mm, w, lang);
+                [a, b]
+            }
+            _ => [self.text.clone(), self.value_text.clone()],
+        }
     }
 }
 
@@ -731,56 +786,12 @@ impl Raw {
 
     fn finish(self, b: &Aabb, set: &SupportSet, q_min: f32) -> RiskZone {
         let c = self.sum / self.cnt;
-        let loc = place_de([c.x, c.y, c.z], b);
-        let n = self.supports.len();
-        let (text, value_text) = match self.kind {
-            RiskKind::Span => (format!("Freier Überhang {loc}"), format!("{} mm bis zur nächsten Stütze", de(self.value, 1))),
-            RiskKind::TipLoad => (
-                format!("Wenige Stützen für die Fläche {loc}"),
-                format!("{} mm² je Stütze", de(self.aux, 0)),
-            ),
-            RiskKind::Slender => {
-                let d = self.supports.first().and_then(|&id| set.get(id)).map_or(0.0, |s| s.shaft_diameter_mm);
-                let what = if n > 1 { format!("{} lange, dünne Stützen", thousands_de(n)) } else { "Lange, dünne Stütze".into() };
-                (format!("{what} {loc}"), format!("{} mm lang, Ø {} mm", de(self.aux, 0), de(d, 1)))
-            }
-            RiskKind::LongSupport => {
-                let mm = de(self.value, 0);
-                let text = if n > 1 { format!("Stützen bis {mm} mm lang – flacher kippen") } else { format!("Stütze {mm} mm lang – flacher kippen") };
-                let what = if n > 1 { format!("{} Stützen", thousands_de(n)) } else { "1 Stütze".into() };
-                (text, format!("{what} über {} mm", de(self.limit[0], 0)))
-            }
-            RiskKind::Hold => (
-                format!("Zu wenig Halt in {} mm Höhe", de(self.at[2], 0)),
-                format!("Halt {} % statt {} %", de(self.value, 2), de(q_min, 1)),
-            ),
-            RiskKind::Cosmetic => {
-                let what = if n > 1 { format!("{} Stützen", thousands_de(n)) } else { "Stütze".into() };
-                (format!("{what} auf einer Sichtfläche {loc}"), "Narbe sichtbar".into())
-            }
-            RiskKind::Island => (
-                format!("Teil ohne Halt {loc}"),
-                format!("{} mm² in {} mm Höhe", de(self.value, 1), de(self.at[2], 1)),
-            ),
-            RiskKind::FlatUnderside => (
-                FLAT_UNDERSIDE_DE.to_owned(),
-                // Stützenzahl steht in der Halt-Karte schon im Block „Stützen“ (jede Kennzahl einmal)
-                format!("{} mm² flach", thousands_de(self.value.round() as usize)),
-            ),
-            RiskKind::SuctionCup => (
-                if self.aux > 0.5 { SUCTION_CUP_CLOSING_DE } else { SUCTION_CUP_DE }.to_owned(),
-                format!("{} mm²", de(self.value, 0)),
-            ),
-            RiskKind::ClosedVoid => (CLOSED_VOID_DE.to_owned(), format!("{} mm³", de(self.value, 0))),
-            RiskKind::ResinTrap => (
-                if self.level == Level::Red { "Große Harzfalle – kippen oder Ablaufloch" } else { "Harzfalle – kippen" }.to_owned(),
-                format!("{} mm³", de(self.value, 0)),
-            ),
-            RiskKind::PeelArea => (
-                "Große Abzugsfläche – 30–45° kippen".to_owned(),
-                format!("{} mm² in {} mm Höhe", de(self.value, 0), de(self.at[2], 0)),
-            ),
+        let shaft_mm = match self.kind {
+            RiskKind::Slender => self.supports.first().and_then(|&id| set.get(id)).map_or(0.0, |s| s.shaft_diameter_mm),
+            _ => 0.0,
         };
+        let words = Words { place: Place::of([c.x, c.y, c.z], b), n: self.supports.len(), aux: self.aux, shaft_mm, q_min };
+        let (text, value_text) = zone_texts(self.kind, self.level, self.value, self.limit, self.at, &words, Lang::De);
         // Hülle: Bereich am Modell, dazu die Stützen (Kontakt bis Landung) und der Ort selbst
         let at = V3::from(self.at);
         let (mut lo, mut hi) = self.bx.unwrap_or((at, at));
@@ -810,7 +821,97 @@ impl Raw {
             value_text,
             fix: self.fix,
             ops: self.ops,
+            words: Some(words),
         }
+    }
+}
+
+/// `(Text, Wert)` einer Zone in `lang` – einzige Stelle der Zonentexte (Deutsch landet in
+/// `RiskZone::text`/`value_text`).
+fn zone_texts(kind: RiskKind, level: Level, value: f32, limit: [f32; 2], at: [f32; 3], w: &Words, lang: Lang) -> (String, String) {
+    let num = |x: f32, d: usize| lang.num(x, d);
+    let loc = w.place.text(lang);
+    let n = w.n;
+    let en = lang == Lang::En;
+    match kind {
+        RiskKind::Span if en => (format!("Unsupported overhang {loc}"), format!("{} mm to the nearest support", num(value, 1))),
+        RiskKind::Span => (format!("Freier Überhang {loc}"), format!("{} mm bis zur nächsten Stütze", num(value, 1))),
+        RiskKind::TipLoad if en => (format!("Few supports for the area {loc}"), format!("{} mm² per support", num(w.aux, 0))),
+        RiskKind::TipLoad => (format!("Wenige Stützen für die Fläche {loc}"), format!("{} mm² je Stütze", num(w.aux, 0))),
+        RiskKind::Slender => {
+            let what = match (en, n > 1) {
+                (true, true) => format!("{} long, thin supports", lang.int(n)),
+                (true, false) => "Long, thin support".into(),
+                (false, true) => format!("{} lange, dünne Stützen", lang.int(n)),
+                (false, false) => "Lange, dünne Stütze".into(),
+            };
+            let value = match en {
+                true => format!("{} mm long, Ø {} mm", num(w.aux, 0), num(w.shaft_mm, 1)),
+                false => format!("{} mm lang, Ø {} mm", num(w.aux, 0), num(w.shaft_mm, 1)),
+            };
+            (format!("{what} {loc}"), value)
+        }
+        RiskKind::LongSupport => {
+            let mm = num(value, 0);
+            let lim = num(limit[0], 0);
+            match (en, n > 1) {
+                (true, true) => (format!("Supports up to {mm} mm long – lay flatter"), format!("{} supports over {lim} mm", lang.int(n))),
+                (true, false) => (format!("Support {mm} mm long – lay flatter"), format!("1 support over {lim} mm")),
+                (false, true) => (format!("Stützen bis {mm} mm lang – flacher kippen"), format!("{} Stützen über {lim} mm", lang.int(n))),
+                (false, false) => (format!("Stütze {mm} mm lang – flacher kippen"), format!("1 Stütze über {lim} mm")),
+            }
+        }
+        RiskKind::Hold if en => (
+            format!("Too little hold at {} mm height", num(at[2], 0)),
+            format!("Hold {} % instead of {} %", num(value, 2), num(w.q_min, 1)),
+        ),
+        RiskKind::Hold => (
+            format!("Zu wenig Halt in {} mm Höhe", num(at[2], 0)),
+            format!("Halt {} % statt {} %", num(value, 2), num(w.q_min, 1)),
+        ),
+        RiskKind::Cosmetic => {
+            let text = match (en, n > 1) {
+                (true, true) => format!("{} supports on a visible face {loc}", lang.int(n)),
+                (true, false) => format!("Support on a visible face {loc}"),
+                (false, true) => format!("{} Stützen auf einer Sichtfläche {loc}", lang.int(n)),
+                (false, false) => format!("Stütze auf einer Sichtfläche {loc}"),
+            };
+            (text, lang.pick("Narbe sichtbar", "Visible scar").into())
+        }
+        RiskKind::Island if en => (format!("Part without support {loc}"), format!("{} mm² at {} mm height", num(value, 1), num(at[2], 1))),
+        RiskKind::Island => (format!("Teil ohne Halt {loc}"), format!("{} mm² in {} mm Höhe", num(value, 1), num(at[2], 1))),
+        RiskKind::FlatUnderside => (
+            flat_underside_text(lang).to_owned(),
+            // Stützenzahl steht in der Halt-Karte schon im Block „Stützen“ (jede Kennzahl einmal)
+            format!("{} mm² {}", lang.int(value.round() as usize), lang.pick("flach", "flat")),
+        ),
+        RiskKind::SuctionCup => {
+            let text = match (en, w.aux > 0.5) {
+                (true, true) => SUCTION_CUP_CLOSING_EN,
+                (true, false) => SUCTION_CUP_EN,
+                (false, true) => SUCTION_CUP_CLOSING_DE,
+                (false, false) => SUCTION_CUP_DE,
+            };
+            (text.to_owned(), format!("{} mm²", num(value, 0)))
+        }
+        RiskKind::ClosedVoid => (lang.pick(CLOSED_VOID_DE, CLOSED_VOID_EN).to_owned(), format!("{} mm³", num(value, 0))),
+        RiskKind::ResinTrap => {
+            let text = match (en, level == Level::Red) {
+                (true, true) => "Large resin trap – tilt or add a drain hole",
+                (true, false) => "Resin trap – tilt",
+                (false, true) => "Große Harzfalle – kippen oder Ablaufloch",
+                (false, false) => "Harzfalle – kippen",
+            };
+            (text.to_owned(), format!("{} mm³", num(value, 0)))
+        }
+        RiskKind::PeelArea if en => (
+            "Large peel area – tilt 30–45°".to_owned(),
+            format!("{} mm² at {} mm height", num(value, 0), num(at[2], 0)),
+        ),
+        RiskKind::PeelArea => (
+            "Große Abzugsfläche – 30–45° kippen".to_owned(),
+            format!("{} mm² in {} mm Höhe", num(value, 0), num(at[2], 0)),
+        ),
     }
 }
 
@@ -907,53 +1008,68 @@ fn merge(raw: Vec<Raw>) -> Vec<Raw> {
 
 /// Ort in Alltagsbegriffen (Blick wie Frontansicht: vorne = −Y, links = −X).
 pub fn place_de(at: [f32; 3], b: &Aabb) -> String {
-    let third = |v: f32, lo: f32, hi: f32, neg: &'static str, pos: &'static str| {
-        let w = hi - lo;
-        if w < 3.0 {
-            return "";
-        }
-        let f = (v - lo) / w;
-        if f < 1.0 / 3.0 {
-            neg
-        } else if f > 2.0 / 3.0 {
-            pos
-        } else {
-            ""
-        }
-    };
-    let row = third(at[1], b.min[1], b.max[1], "vorne", "hinten");
-    let col = third(at[0], b.min[0], b.max[0], "links", "rechts");
-    match (row, col) {
-        ("", "") => "in der Mitte".into(),
-        (r, "") => r.into(),
-        ("", c) => c.into(),
-        (r, c) => format!("{r} {c}"),
-    }
+    place(at, b, Lang::De)
 }
 
-/// Zahl mit Komma und Tausenderpunkt („10.360“, „1.234,5“).
-fn de(x: f32, decimals: usize) -> String {
-    let text = format!("{:.*}", decimals, x.abs());
-    let (int, frac) = text.split_once('.').map_or((text.as_str(), None), |(i, f)| (i, Some(f)));
-    let sign = if x < 0.0 && text.bytes().any(|b| (b'1'..=b'9').contains(&b)) { "-" } else { "" };
-    let int = thousands_de(int.parse().unwrap_or(0));
-    match frac {
-        Some(f) => format!("{sign}{int},{f}"),
-        None => format!("{sign}{int}"),
+/// Wie [`place_de`] in `lang` („hinten links“ bzw. „at the back left“).
+pub fn place(at: [f32; 3], b: &Aabb, lang: Lang) -> String {
+    Place::of(at, b).text(lang)
+}
+
+/// Drittel des Modells, in dem ein Ort liegt: `row` −1 vorne, 1 hinten; `col` −1 links, 1 rechts;
+/// 0 Mitte (bzw. Modell schmaler als 3 mm).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Place {
+    row: i8,
+    col: i8,
+}
+
+impl Place {
+    fn of(at: [f32; 3], b: &Aabb) -> Self {
+        let third = |v: f32, lo: f32, hi: f32| -> i8 {
+            let w = hi - lo;
+            if w < 3.0 {
+                return 0;
+            }
+            let f = (v - lo) / w;
+            if f < 1.0 / 3.0 {
+                -1
+            } else if f > 2.0 / 3.0 {
+                1
+            } else {
+                0
+            }
+        };
+        Self { row: third(at[1], b.min[1], b.max[1]), col: third(at[0], b.min[0], b.max[0]) }
+    }
+
+    fn text(self, lang: Lang) -> String {
+        let row = match self.row {
+            -1 => lang.pick("vorne", "front"),
+            1 => lang.pick("hinten", "back"),
+            _ => "",
+        };
+        let col = match self.col {
+            -1 => lang.pick("links", "left"),
+            1 => lang.pick("rechts", "right"),
+            _ => "",
+        };
+        match (lang, row, col) {
+            (Lang::De, "", "") => "in der Mitte".into(),
+            (Lang::De, r, "") => r.into(),
+            (Lang::De, "", c) => c.into(),
+            (Lang::De, r, c) => format!("{r} {c}"),
+            (Lang::En, "", "") => "in the middle".into(),
+            (Lang::En, r, "") => format!("at the {r}"),
+            (Lang::En, "", c) => format!("on the {c}"),
+            (Lang::En, r, c) => format!("at the {r} {c}"),
+        }
     }
 }
 
 /// Ganze Zahl mit Tausenderpunkt („2.179“).
 pub fn thousands_de(n: usize) -> String {
-    let d = n.to_string();
-    let mut out = String::with_capacity(d.len() + d.len() / 3);
-    for (i, c) in d.chars().enumerate() {
-        if i > 0 && (d.len() - i) % 3 == 0 {
-            out.push('.');
-        }
-        out.push(c);
-    }
-    out
+    Lang::De.int(n)
 }
 
 /// Text der Zone [`RiskKind::FlatUnderside`].
@@ -963,6 +1079,22 @@ pub const SUCTION_CUP_DE: &str = "Saugnapf – kippen oder Belüftungsloch";
 pub const SUCTION_CUP_CLOSING_DE: &str = "Saugnapf, wird zum Hohlraum – Belüftungsloch im CAD";
 /// Text der Zone [`RiskKind::ClosedVoid`].
 pub const CLOSED_VOID_DE: &str = "Geschlossener Hohlraum – Ablauflöcher im CAD";
+/// Englische Gegenstücke (Oberflächensprache Englisch, [`RiskZone::plain`]).
+pub const FLAT_UNDERSIDE_EN: &str = "Large flat underside – tilting recommended";
+pub const SUCTION_CUP_EN: &str = "Suction cup – tilt or add a vent hole";
+pub const SUCTION_CUP_CLOSING_EN: &str = "Suction cup, becomes a cavity – vent hole in CAD";
+pub const CLOSED_VOID_EN: &str = "Closed cavity – drain holes in CAD";
+
+/// Text der Zone [`RiskKind::FlatUnderside`] in `lang` – ORSA erkennt daran den Hinweis „Lage
+/// vorschlagen“ ([`is_flat_underside_text`]).
+pub fn flat_underside_text(lang: Lang) -> &'static str {
+    lang.pick(FLAT_UNDERSIDE_DE, FLAT_UNDERSIDE_EN)
+}
+
+/// Ist `text` der Text der flachen Unterseite (in irgendeiner Sprache)?
+pub fn is_flat_underside_text(text: &str) -> bool {
+    text == FLAT_UNDERSIDE_DE || text == FLAT_UNDERSIDE_EN
+}
 
 /// Stufe für „ab Schwelle“ (≥, wie die Tabelle in CLAUDE.md).
 fn at_least(v: f32, lim: [f32; 2]) -> Level {
@@ -1428,6 +1560,10 @@ mod tests {
     use analyze::NormalCone;
     use meshkit::primitives::cuboid;
     use testmodels as tm;
+
+    fn de(x: f32, decimals: usize) -> String {
+        Lang::De.num(x, decimals)
+    }
 
     fn run(m: &Mesh, rot: [f32; 3], p: &SupportParams, c: &Cosmetic) -> (SupportSet, RiskMap) {
         let (set, r) = generate(m, rot, p, c);
@@ -1954,5 +2090,75 @@ mod tests {
         let old: RiskZone = serde_json::from_value(v).unwrap();
         assert_eq!((old.radius_mm, old.box_mm, old.faces.len(), old.view_dir), (0.0, None, 0, None));
         assert_eq!(old.text, map.zones[0].text);
+    }
+
+    /// Oberflächensprache Englisch: jede Zonenart englisch, ohne deutsche Wörter und deutsche
+    /// Zahlen; Deutsch unverändert (= `text`/`value_text`); Tag mit „ · “ wie auf Deutsch.
+    /// Gelesene Karten (ohne Bausteine) bleiben deutsch.
+    #[test]
+    fn zone_texts_follow_language() {
+        let th = RiskThresholds::default();
+        let mut maps = Vec::new();
+        // Spannweite: ausgedünnte Unterseite; Inseln: keine Stützen
+        let cube = tm::cube();
+        let (set, _) = generate(&cube, [0.0; 3], &SupportParams::default(), &Cosmetic::default());
+        for keep in [4, 1_000_000] {
+            let mut s = set.clone();
+            s.retain(|x| x.id % keep == 0);
+            let r = report(&cube.oriented([0.0; 3]).0, &s, 0);
+            maps.push(risks_full(&cube, &s, &r, &th));
+        }
+        // Halt-Quote und Fläche je Spitze: eine Stütze unter der Ecke
+        let corner = cuboid(V3::zeros(), V3::repeat(13.2));
+        let rot = [45.0, 35.26, 0.0];
+        let (mut s, _) = generate(&corner, rot, &SupportParams::default(), &Cosmetic::default());
+        s.retain(|x| x.source == Source::Minimum);
+        let r = report(&corner.oriented(rot).0, &s, 0);
+        maps.push(risks_full(&corner, &s, &r, &th));
+        // Sichtfläche, lange Stützen, flache Unterseite, Abzugsfläche, Saugnapf, Harzfalle, Hohlraum
+        let c = Cosmetic { cones: vec![NormalCone { dir: [0.0, 0.0, -1.0], angle_deg: 10.0 }], faces: vec![] };
+        maps.push(run(&cube, [0.0; 3], &SupportParams { avoid_cosmetic: false, ..Default::default() }, &c).1);
+        maps.push(run(&tm::island_hook(), [0.0; 3], &SupportParams { lift_mm: 20.0, ..Default::default() }, &Cosmetic::default()).1);
+        maps.push(run(&cuboid(V3::zeros(), V3::new(120.0, 90.0, 3.0)), [0.0; 3], &SupportParams::default(), &Cosmetic::default()).1);
+        maps.push(run(&tm::cup(), [0.0; 3], &SupportParams::default(), &Cosmetic::default()).1);
+        maps.push(run(&tm::cup(), [180.0, -45.0, 180.0], &SupportParams::default(), &Cosmetic::default()).1);
+        maps.push(run(&tm::hollow_sphere(), [0.0; 3], &SupportParams::default(), &Cosmetic::default()).1);
+
+        let mut kinds = std::collections::BTreeSet::new();
+        for map in &maps {
+            for z in &map.zones {
+                kinds.insert(z.kind);
+                assert_eq!(z.plain(Lang::De), [z.text.clone(), z.value_text.clone()]);
+                let en = z.plain(Lang::En);
+                assert_ne!(en[0], z.text, "{:?} nicht übersetzt", z.kind);
+                let traces = meshkit::lang::german_traces(&en.join(" | "));
+                assert!(traces.is_empty(), "{:?}: {en:?} enthält {traces:?}", z.kind);
+            }
+            let tag = map.tag_in(Lang::En);
+            assert!(meshkit::lang::german_traces(&tag).is_empty() && tag.ends_with(" · uncalibrated"), "{tag}");
+            assert_eq!(map.tag_in(Lang::De), map.tag());
+            for (_, row) in map.summary_levels(3, Lang::En) {
+                assert!(meshkit::lang::german_traces(&row.join(" ")).is_empty(), "{row:?}");
+            }
+            assert_eq!(map.summary(3, Lang::De), map.summary_de(3));
+        }
+        for k in [RiskKind::Span, RiskKind::TipLoad, RiskKind::LongSupport, RiskKind::Hold, RiskKind::Cosmetic, RiskKind::Island] {
+            assert!(kinds.contains(&k), "{k:?} fehlt: {kinds:?}");
+        }
+        for k in [RiskKind::FlatUnderside, RiskKind::SuctionCup, RiskKind::ClosedVoid, RiskKind::ResinTrap, RiskKind::PeelArea] {
+            assert!(kinds.contains(&k), "{k:?} fehlt: {kinds:?}");
+        }
+        assert_eq!(Level::Green.label(Lang::En), "No risks found");
+        assert!(is_flat_underside_text(FLAT_UNDERSIDE_EN) && is_flat_underside_text(FLAT_UNDERSIDE_DE));
+        let b = Aabb { min: [0.0; 3], max: [30.0; 3] };
+        assert_eq!(place([1.0, 29.0, 0.0], &b, Lang::En), "at the back left");
+        assert_eq!(place([1.0, 29.0, 0.0], &b, Lang::De), "hinten links");
+        assert_eq!(place([15.0, 2.0, 0.0], &b, Lang::En), "at the front");
+        assert_eq!(place([29.0, 15.0, 0.0], &b, Lang::En), "on the right");
+        assert_eq!(place([15.0, 15.0, 0.0], &b, Lang::En), "in the middle");
+
+        // gelesene Karte: keine Bausteine → deutsch
+        let z: RiskZone = serde_json::from_value(serde_json::to_value(&maps[0].zones[0]).unwrap()).unwrap();
+        assert_eq!(z.plain(Lang::En), [z.text.clone(), z.value_text.clone()]);
     }
 }

@@ -172,6 +172,9 @@ pub struct Current {
     /// Format, das der Drucker annimmt (ORSA meldet die Dateiendung: `goo`, `ctb`, `nanodlp`).
     #[serde(default)]
     pub output_format: Option<String>,
+    /// Oberflächensprache von ORSA (`"de"` bzw. `"en"`); `None`: ältere ORSA – dann Deutsch.
+    #[serde(default)]
+    pub ui_language: Option<String>,
 }
 
 impl Current {

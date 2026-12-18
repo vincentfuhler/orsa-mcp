@@ -2,7 +2,7 @@
 
 use analyze::{Analysis, AnalysisParams, Cosmetic};
 use anyhow::{Context, Result, anyhow, bail};
-use meshkit::{EdgeReport, Mesh, V3};
+use meshkit::{EdgeReport, Lang, Mesh, V3};
 use orient::{Constraints, Scored};
 use profile::Profile;
 use render::{BLUE, GREEN, GREY, Layer, Marker, ORANGE, RED, Scene, View};
@@ -55,6 +55,9 @@ pub struct Session {
     orsa_mark: Option<OrsaMark>,
     /// Löcher am Modell (Modellrahmen, siehe `holes::Hole`); `mesh` ist das gebohrte Netz.
     pub holes: Vec<holes::Hole>,
+    /// Oberflächensprache von ORSA für alles, was der Nutzer dort sieht (Karten, Statuszeilen,
+    /// Szenentitel, Lochtexte); vor jedem Werkzeugaufruf aus `current.toml` ([`ui_language`]).
+    pub lang: Lang,
     /// Ungebohrtes Netz (nur für Modelle aus einer Datei; bei Modellen aus ORSA bohrt ORSA)
     original: Option<Mesh>,
     /// Je Dreieck von `mesh` sein Dreieck in `original` (`holes::NEW_FACE`: Lochwand)
@@ -328,27 +331,8 @@ zuerst load_from_mslicer"
         let topo = m.edge_report();
         let b = m.bounds();
         let size = b.size();
-        let mut w = Vec::new();
-        if !topo.watertight {
-            w.push(format!(
-                "Nicht wasserdicht ({} offene, {} nicht-mannigfaltige Kanten) – Analyse/Slicing evtl. fehlerhaft, Netz reparieren",
-                topo.boundary_edges, topo.non_manifold_edges
-            ));
-        }
-        if topo.inconsistent_edges > 0 {
-            w.push(format!("{} Kanten mit gekippten Normalen", topo.inconsistent_edges));
-        }
         let vol = m.volume();
-        if vol < 0.0 {
-            w.push("Negatives Volumen – Normalen zeigen nach innen".into());
-        }
-        let maxd = size[0].max(size[1]).max(size[2]);
-        if maxd < 2.0 {
-            w.push("Sehr klein (< 2 mm) – Einheit Zoll/Meter? `scale` setzen (25.4 bzw. 1000)".into());
-        }
-        if maxd > 400.0 {
-            w.push("Sehr groß (> 400 mm) – Einheit µm/0.1 mm? `scale` prüfen".into());
-        }
+        let w = mesh_warnings(&topo, vol, size, Lang::De);
         let info = MeshInfo {
             path: path.into(),
             triangles: m.faces.len(),
@@ -360,7 +344,14 @@ zuerst load_from_mslicer"
             warnings: w,
             visible_faces: None,
         };
-        *self = Session { path: Some(path.into()), mesh: Some(m), cosmetic: cosmetic.unwrap_or_default(), mesh_info: Some(info.clone()), ..Default::default() };
+        *self = Session {
+            path: Some(path.into()),
+            mesh: Some(m),
+            cosmetic: cosmetic.unwrap_or_default(),
+            mesh_info: Some(info.clone()),
+            lang: self.lang,
+            ..Default::default()
+        };
         Ok((info, face_map))
     }
 
@@ -768,8 +759,9 @@ die Sitzung hat jetzt auch keine".to_owned());
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Modell".into());
+            .unwrap_or_else(|| self.lang.pick("Modell", "Model").into());
         let r = self.rotation;
+        let l = self.lang;
         // aus mslicer geladen: das Original dort drehen statt eine Kopie zu zeigen
         let replaces = self.mslicer.as_ref().and_then(|m| m.id);
         let mut objs = Vec::new();
@@ -785,7 +777,7 @@ die Sitzung hat jetzt auch keine".to_owned());
                     points: None,
                 });
                 objs.push(SceneObject {
-                    name: format!("Stützen + Raft ({})", set.supports.len()),
+                    name: format!("{} ({})", l.pick("Stützen + Raft", "Supports + Raft"), set.supports.len()),
                     mesh: s,
                     color: [0.15, 0.7, 0.3],
                     role: Some("supports"),
@@ -821,7 +813,7 @@ die Sitzung hat jetzt auch keine".to_owned());
                 markers.append(&meshkit::primitives::sphere(V3::new(p[0], p[1], p[2]), 0.8, 16));
             }
             objs.push(SceneObject {
-                name: format!("Inseln ohne Halt ({})", islands.len()),
+                name: format!("{} ({})", l.pick("Inseln ohne Halt", "Islands without hold"), islands.len()),
                 mesh: markers,
                 color: [0.95, 0.1, 0.1],
                 role: Some("marker"),
@@ -829,9 +821,9 @@ die Sitzung hat jetzt auch keine".to_owned());
                 points: Some(points),
             });
         }
-        let sup = self.supports.as_ref().map(|s| format!(" · {} Stützen", supportgen::risk::thousands_de(s.supports.len()))).unwrap_or_default();
-        let prefix = if self.preview { "Vorschau · " } else { "" };
-        let title = format!("{prefix}{name} · Rotation {}{sup}", crate::cards::rot(r));
+        let sup = self.supports.as_ref().map(|s| format!(" · {} {}", l.int(s.supports.len()), l.pick("Stützen", "supports"))).unwrap_or_default();
+        let prefix = if self.preview { l.pick("Vorschau · ", "Preview · ") } else { "" };
+        let title = format!("{prefix}{name} · Rotation {}{sup}", crate::cards::rot_in(r, l));
         let scene = LiveScene {
             objects: objs,
             rotation_deg: Some(r),
@@ -841,6 +833,49 @@ die Sitzung hat jetzt auch keine".to_owned());
         };
         Some((title, scene))
     }
+}
+
+/// Warnungen zum Netz (Topologie, Volumen, Größe). Deutsch für Claude (mit Werkzeughinweisen,
+/// `MeshInfo::warnings`); Englisch für die Netz-Karte in ORSA.
+pub fn mesh_warnings(topo: &EdgeReport, volume: f32, size: [f32; 3], lang: Lang) -> Vec<String> {
+    let en = lang == Lang::En;
+    let mut w = Vec::new();
+    if !topo.watertight {
+        w.push(match en {
+            true => format!(
+                "Not watertight ({} open, {} non-manifold edges) – analysis/slicing may be wrong, repair the mesh",
+                lang.int(topo.boundary_edges),
+                lang.int(topo.non_manifold_edges)
+            ),
+            false => format!(
+                "Nicht wasserdicht ({} offene, {} nicht-mannigfaltige Kanten) – Analyse/Slicing evtl. fehlerhaft, Netz reparieren",
+                topo.boundary_edges, topo.non_manifold_edges
+            ),
+        });
+    }
+    if topo.inconsistent_edges > 0 {
+        w.push(match en {
+            true => format!("{} edges with flipped normals", lang.int(topo.inconsistent_edges)),
+            false => format!("{} Kanten mit gekippten Normalen", topo.inconsistent_edges),
+        });
+    }
+    if volume < 0.0 {
+        w.push(lang.pick("Negatives Volumen – Normalen zeigen nach innen", "Negative volume – normals point inwards").into());
+    }
+    let maxd = size[0].max(size[1]).max(size[2]);
+    if maxd < 2.0 {
+        w.push(
+            lang.pick(
+                "Sehr klein (< 2 mm) – Einheit Zoll/Meter? `scale` setzen (25.4 bzw. 1000)",
+                "Very small (< 2 mm) – unit inches or meters? Scale by 25.4 or 1000",
+            )
+            .into(),
+        );
+    }
+    if maxd > 400.0 {
+        w.push(lang.pick("Sehr groß (> 400 mm) – Einheit µm/0.1 mm? `scale` prüfen", "Very large (> 400 mm) – unit µm or 0.1 mm? Check the scale").into());
+    }
+    w
 }
 
 /// Zwei Hinweise zu einem verbinden.
@@ -901,6 +936,15 @@ impl From<&profile::Current> for PrinterState {
             format: format.unwrap_or(profile::FALLBACK_FORMAT).to_ascii_lowercase(),
         }
     }
+}
+
+/// Oberflächensprache laut ORSA-Auswahl (`current.toml`, Feld `ui_language`); fehlt die Datei
+/// oder das Feld (ältere ORSA): Deutsch. Billig genug für jeden Werkzeugaufruf.
+pub fn ui_language() -> Lang {
+    profile::config_dir()
+        .and_then(|d| profile::Current::load(&d).ok())
+        .and_then(|c| c.ui_language)
+        .map_or(Lang::De, |c| Lang::from_code(&c))
 }
 
 /// Drucker aus der ORSA-Auswahl, falls lesbar.

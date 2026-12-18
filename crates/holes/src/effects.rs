@@ -7,7 +7,7 @@
 //! Hintergrund unkritisch.
 
 use analyze::{Analysis, AnalysisParams, Cosmetic, Pocket, PocketKind};
-use meshkit::{Mesh, V3};
+use meshkit::{Lang, Mesh, V3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -39,14 +39,58 @@ impl ZoneEffect {
     pub fn fixed(&self) -> bool {
         self.after.is_none()
     }
+
+    /// `(preview_text, result_text)` in `lang` – aus den Feldern gebildet, Deutsch genau wie die
+    /// gespeicherten Texte.
+    pub fn texts(&self, lang: Lang) -> (String, String) {
+        effect_texts(self.kind, self.before, self.after, self.holes.len(), self.diameter_mm, lang)
+    }
+
+    /// Texte in `lang` setzen (z. B. für die Oberflächensprache Englisch).
+    pub fn localized(mut self, lang: Lang) -> Self {
+        (self.preview_text, self.result_text) = self.texts(lang);
+        self
+    }
 }
 
-fn name(kind: PocketKind) -> &'static str {
-    match kind {
-        PocketKind::SuctionCup => "Saugnapf",
-        PocketKind::ResinTrap => "Harzfalle",
-        PocketKind::ClosedCavity => "Hohlraum",
+/// Name der Muldenart in `lang`.
+pub fn pocket_name(kind: PocketKind, lang: Lang) -> &'static str {
+    match (kind, lang) {
+        (PocketKind::SuctionCup, Lang::De) => "Saugnapf",
+        (PocketKind::ResinTrap, Lang::De) => "Harzfalle",
+        (PocketKind::ClosedCavity, Lang::De) => "Hohlraum",
+        (PocketKind::SuctionCup, Lang::En) => "Suction cup",
+        (PocketKind::ResinTrap, Lang::En) => "Resin trap",
+        (PocketKind::ClosedCavity, Lang::En) => "Cavity",
     }
+}
+
+/// Vorschau- und Ergebnistext (siehe [`ZoneEffect::preview_text`], [`ZoneEffect::result_text`]).
+fn effect_texts(kind: PocketKind, v: f32, rest: Option<(PocketKind, f32)>, n: usize, dia: f32, lang: Lang) -> (String, String) {
+    let name = |k| pocket_name(k, lang);
+    let num = |x| num(x, lang);
+    let preview_text = match rest {
+        None => format!("{} {} {} → {}", name(kind), num(v), unit(kind), lang.pick("keine", "none")),
+        Some((k, w)) if k == kind => format!("{} {} → {} {}", name(kind), num(v), num(w), unit(kind)),
+        Some((k, w)) => format!("{} {} {} → {} {} {}", name(kind), num(v), unit(kind), name(k), num(w), unit(k)),
+    };
+    let result_text = match (rest, lang) {
+        (None, _) if n == 0 => format!("{} {}", name(kind), lang.pick("behoben", "fixed")),
+        (None, Lang::De) => format!(
+            "{} behoben – {} Ø {} mm",
+            name(kind),
+            if n == 1 { "1 Loch".to_owned() } else { format!("{n} Löcher") },
+            dia_text(dia, lang)
+        ),
+        (None, Lang::En) => format!(
+            "{} fixed – {} Ø {} mm",
+            name(kind),
+            if n == 1 { "1 hole".to_owned() } else { format!("{n} holes") },
+            dia_text(dia, lang)
+        ),
+        (Some(_), _) => format!("{preview_text} – {}", lang.pick("Loch zu klein?", "Hole too small?")),
+    };
+    (preview_text, result_text)
 }
 
 fn unit(kind: PocketKind) -> &'static str {
@@ -66,18 +110,18 @@ fn relevant(kind: PocketKind, p: &Pocket) -> bool {
 }
 
 /// Zahl deutsch: Tausenderpunkt, Dezimalkomma (unter 10 eine Nachkommastelle).
+#[cfg(test)]
 pub(crate) fn de(x: f32) -> String {
+    num(x, Lang::De)
+}
+
+/// Zahl in `lang` mit Tausendertrenner (unter 10 eine Nachkommastelle).
+fn num(x: f32, lang: Lang) -> String {
     if x.abs() < 10.0 {
-        return format!("{x:.1}").replace('.', ",");
+        let (s, p) = (format!("{x:.1}"), lang.pick(".", ","));
+        return s.replace('.', p);
     }
-    let s = format!("{:.0}", x.abs());
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push('.');
-        }
-        out.push(c);
-    }
+    let out = lang.int(format!("{:.0}", x.abs()).parse::<usize>().unwrap_or(0));
     if x < 0.0 { format!("-{out}") } else { out }
 }
 
@@ -110,6 +154,11 @@ fn opens_into(h: &Hole, p: &Pocket) -> bool {
 /// danach zählt jede überlappende Mulde über der Schwelle (auch eine andere Art, z. B. wird ein
 /// Hohlraum mit nur einem Loch zur Harzfalle).
 pub fn zone_effects(before: &Analysis, after: &Analysis, holes: &[Hole]) -> Vec<ZoneEffect> {
+    zone_effects_in(before, after, holes, Lang::De)
+}
+
+/// Wie [`zone_effects`], Texte in `lang`.
+pub fn zone_effects_in(before: &Analysis, after: &Analysis, holes: &[Hole], lang: Lang) -> Vec<ZoneEffect> {
     let mut out = Vec::new();
     for (kind, list) in lists(before) {
         for (index, p) in list.iter().enumerate() {
@@ -150,21 +199,7 @@ pub fn zone_effects(before: &Analysis, after: &Analysis, holes: &[Hole]) -> Vec<
             }
             let dia = ids.iter().map(|h| h.diameter_mm).fold(0.0, f32::max);
             let n = ids.len();
-            let preview_text = match rest {
-                None => format!("{} {} {} → keine", name(kind), de(v), unit(kind)),
-                Some((k, w)) if k == kind => format!("{} {} → {} {}", name(kind), de(v), de(w), unit(kind)),
-                Some((k, w)) => format!("{} {} {} → {} {} {}", name(kind), de(v), unit(kind), name(k), de(w), unit(k)),
-            };
-            let result_text = match rest {
-                None if n == 0 => format!("{} behoben", name(kind)),
-                None => format!(
-                    "{} behoben – {} Ø {} mm",
-                    name(kind),
-                    if n == 1 { "1 Loch".to_owned() } else { format!("{n} Löcher") },
-                    de_dia(dia)
-                ),
-                Some(_) => format!("{preview_text} – Loch zu klein?"),
-            };
+            let (preview_text, result_text) = effect_texts(kind, v, rest, n, dia, lang);
             out.push(ZoneEffect {
                 kind,
                 index,
@@ -180,9 +215,9 @@ pub fn zone_effects(before: &Analysis, after: &Analysis, holes: &[Hole]) -> Vec<
     out
 }
 
-/// Durchmesser ohne überflüssige Nachkommastelle: 3 → „3“, 2,5 → „2,5“.
-fn de_dia(d: f32) -> String {
-    if (d - d.round()).abs() < 0.05 { format!("{:.0}", d) } else { format!("{d:.1}").replace('.', ",") }
+/// Durchmesser ohne überflüssige Nachkommastelle: 3 → „3“, 2,5 → „2,5“ (Englisch „2.5“).
+fn dia_text(d: f32, lang: Lang) -> String {
+    if (d - d.round()).abs() < 0.05 { format!("{:.0}", d) } else { format!("{d:.1}").replace('.', lang.pick(",", ".")) }
 }
 
 /// Vorschau: bohrt `new` (Modellrahmen) in eine Kopie von `model` (das aktuelle, ggf. schon
@@ -195,6 +230,18 @@ pub fn preview_effects(
     before: &Analysis,
     cosmetic: &Cosmetic,
 ) -> anyhow::Result<(Vec<ZoneEffect>, Analysis)> {
+    preview_effects_in(model, rot_deg, new, before, cosmetic, Lang::De)
+}
+
+/// Wie [`preview_effects`], Texte in `lang`.
+pub fn preview_effects_in(
+    model: &Mesh,
+    rot_deg: [f32; 3],
+    new: &[Hole],
+    before: &Analysis,
+    cosmetic: &Cosmetic,
+    lang: Lang,
+) -> anyhow::Result<(Vec<ZoneEffect>, Analysis)> {
     let drilled = crate::drill(model, new)?;
     let params = AnalysisParams { voxel_mm: Some(before.voxel_mm), layer_mm: Some(before.layer_mm), on_plate: before.on_plate, ..Default::default() };
     let mut cos = cosmetic.clone();
@@ -202,5 +249,5 @@ pub fn preview_effects(
     let after = analyze::analyze(&drilled, rot_deg, &params, &cos);
     let frame = Frame::of(model, rot_deg);
     let in_frame: Vec<Hole> = new.iter().map(|h| frame.hole_to_analysis(h)).collect();
-    Ok((zone_effects(before, &after, &in_frame), after))
+    Ok((zone_effects_in(before, &after, &in_frame, lang), after))
 }

@@ -6,34 +6,26 @@
 //! `"warn"` (Gelb) oder `"ok"` (unbekannt = normal). Risiko-Zeilen tragen als viertes Element
 //! `"dot"`: ORSA zeichnet davor einen Ampelpunkt in der Farbe des Tons. Ein Block mit
 //! `"collapsed": true` erscheint in ORSA als zugeklappter Abschnitt (fehlt das Feld: offen).
-//! Zahlen deutsch: Dezimalkomma, Tausenderpunkt ab 1.000 („10.360 mm²“, „2.179“).
+//!
+//! Sprache: die Oberflächensprache von ORSA (`Session::lang`). Zahlen deutsch mit Dezimalkomma
+//! und Tausenderpunkt („10.360 mm²“, „2.179“), englisch mit Dezimalpunkt und Tausenderkomma
+//! („10,360 mm²“). Tags bleiben „<Stufe> · <Zusatz>“ (ORSA färbt nach dem Teil vor „ · “).
 
+use meshkit::Lang;
 use serde_json::{Value, json};
 use supportgen::risk::{Level, RiskKind, RiskThresholds};
 
 use crate::session::Session;
 
-/// Zahl mit Komma als Dezimaltrenner und Tausenderpunkt („1.234,5“).
-fn de(x: f32, decimals: usize) -> String {
-    let text = format!("{:.decimals$}", x.abs());
-    let (int, frac) = text.split_once('.').map_or((text.as_str(), None), |(i, f)| (i, Some(f)));
-    let sign = if x < 0.0 && text.bytes().any(|b| (b'1'..=b'9').contains(&b)) { "-" } else { "" };
-    let int = n(int.parse().unwrap_or(0));
-    match frac {
-        Some(f) => format!("{sign}{int},{f}"),
-        None => format!("{sign}{int}"),
-    }
-}
-
-/// Ganze Zahl mit Tausenderpunkt („2.179“).
-fn n(x: impl TryInto<usize>) -> String {
-    supportgen::risk::thousands_de(x.try_into().unwrap_or(usize::MAX))
-}
-
 /// Drehung „138,5° / −33,0° / −76,0°“ wie in ORSA (eine Nachkommastelle, Komma, echtes
 /// Minuszeichen, keine „−0,0°“).
 pub(crate) fn rot(r: [f32; 3]) -> String {
-    r.map(|x| format!("{}°", de((x * 10.0).round() / 10.0 + 0.0, 1)).replace('-', "−")).join(" / ")
+    rot_in(r, Lang::De)
+}
+
+/// Wie [`rot`] in `lang` („138.5° / −33.0° / −76.0°“).
+pub(crate) fn rot_in(r: [f32; 3], lang: Lang) -> String {
+    r.map(|x| format!("{}°", lang.num((x * 10.0).round() / 10.0 + 0.0, 1)).replace('-', "−")).join(" / ")
 }
 
 fn row(a: &str, b: impl Into<String>) -> Value {
@@ -71,42 +63,139 @@ fn card(tab: &str, title: &str, blocks: Vec<Value>) -> Value {
     json!({"tab": tab, "title": title, "blocks": blocks})
 }
 
+/// Bezeichnungen der Karten je Sprache (Englisch wie die Begriffe in ORSA).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum T {
+    Mesh,
+    Topology,
+    Closed,
+    Open,
+    OpenEdges,
+    NonManifold,
+    FlippedNormals,
+    Unit,
+    Assumed,
+    Millimeters,
+    LongestEdge,
+    Warnings,
+    Placements,
+    Placement,
+    Preview,
+    Current,
+    Rank,
+    Height,
+    SupportArea,
+    Islands,
+    SuctionCups,
+    ResinTraps,
+    ClosedCavities,
+    MaxPeel,
+    None,
+    UpTo,
+    Hold,
+    Supports,
+    Count,
+    OwnSupports,
+    LongestSupport,
+    OnModel,
+    IslandsWithoutHold,
+    ContactsOnVisible,
+    Risks,
+    Details,
+    HoldRatio,
+    Target,
+    TotalHeight,
+    Raft,
+}
+
+impl T {
+    fn of(self, lang: Lang) -> &'static str {
+        let (de, en) = match self {
+            T::Mesh => ("Netz", "Mesh"),
+            T::Topology => ("Topologie", "Topology"),
+            T::Closed => ("geschlossen", "closed"),
+            T::Open => ("offen", "open"),
+            T::OpenEdges => ("Offene Kanten", "Open edges"),
+            T::NonManifold => ("Nicht-mannigfaltige Kanten", "Non-manifold edges"),
+            T::FlippedNormals => ("Gekippte Normalen", "Flipped normals"),
+            T::Unit => ("Einheit", "Unit"),
+            T::Assumed => ("Angenommen", "Assumed"),
+            T::Millimeters => ("Millimeter", "Millimeters"),
+            T::LongestEdge => ("Größte Kante", "Longest edge"),
+            T::Warnings => ("Warnungen", "Warnings"),
+            T::Placements => ("Lagevorschläge", "Placement suggestions"),
+            T::Placement => ("Lage", "Placement"),
+            T::Preview => ("Vorschau", "Preview"),
+            T::Current => ("aktiv", "current"),
+            T::Rank => ("Rang", "Rank"),
+            T::Height => ("Höhe", "Height"),
+            T::SupportArea => ("Stützfläche", "Support area"),
+            T::Islands => ("Inseln", "Islands"),
+            T::SuctionCups => ("Saugnäpfe", "Suction cups"),
+            T::ResinTraps => ("Harzfallen", "Resin traps"),
+            T::ClosedCavities => ("Geschlossene Hohlräume", "Closed cavities"),
+            T::MaxPeel => ("Max. Abzugsfläche", "Max. peel area"),
+            T::None => ("keine", "none"),
+            T::UpTo => ("bis", "up to"),
+            T::Hold => ("Halt", "Hold"),
+            T::Supports => ("Stützen", "Supports"),
+            T::Count => ("Anzahl", "Count"),
+            T::OwnSupports => ("davon selbst gesetzt", "of which placed by you"),
+            T::LongestSupport => ("Längste Stütze", "Longest support"),
+            T::OnModel => ("Landen auf dem Modell", "Standing on the model"),
+            T::IslandsWithoutHold => ("Inseln ohne Halt", "Islands without hold"),
+            T::ContactsOnVisible => ("Kontakte auf Sichtflächen", "Contacts on visible faces"),
+            T::Risks => ("Risiken", "Risks"),
+            T::Details => ("Details", "Details"),
+            T::HoldRatio => ("Halt-Quote (min.)", "Hold ratio (min.)"),
+            T::Target => ("Ziel", "target"),
+            T::TotalHeight => ("Gesamthöhe", "Total height"),
+            T::Raft => ("Raft", "Raft"),
+        };
+        lang.pick(de, en)
+    }
+}
+
 /// Reiter Modell: „Netz“ (Topologie und Einheit).
 pub fn model(s: &Session) -> Option<Value> {
+    let l = s.lang;
+    let t = |x: T| x.of(l);
     let i = s.mesh_info.as_ref()?;
-    let t = &i.topology;
+    let topo = &i.topology;
     let longest = i.size_mm.iter().cloned().fold(0.0, f32::max);
     let mut blocks = vec![
         block(
-            "Topologie",
-            if t.watertight { "geschlossen" } else { "offen" },
+            t(T::Topology),
+            t(if topo.watertight { T::Closed } else { T::Open }),
             vec![
-                row_tone("Offene Kanten", n(t.boundary_edges), t.boundary_edges > 0),
-                row_tone("Nicht-mannigfaltige Kanten", n(t.non_manifold_edges), t.non_manifold_edges > 0),
-                row_tone("Gekippte Normalen", n(t.inconsistent_edges), t.inconsistent_edges > 0),
+                row_tone(t(T::OpenEdges), l.int(topo.boundary_edges), topo.boundary_edges > 0),
+                row_tone(t(T::NonManifold), l.int(topo.non_manifold_edges), topo.non_manifold_edges > 0),
+                row_tone(t(T::FlippedNormals), l.int(topo.inconsistent_edges), topo.inconsistent_edges > 0),
             ],
         ),
         block(
-            "Einheit",
+            t(T::Unit),
             "",
-            vec![row("Angenommen", "Millimeter"), row("Größte Kante", format!("{} mm", de(longest, 1)))],
+            vec![row(t(T::Assumed), t(T::Millimeters)), row(t(T::LongestEdge), format!("{} mm", l.num(longest, 1)))],
         ),
     ];
-    if !i.warnings.is_empty() {
-        blocks.push(block("Warnungen", "", i.warnings.iter().map(|w| row_tone(w, "", true)).collect()));
+    // aus den Kennzahlen in der Sprache der Karte (Wortlaut deutsch wie `MeshInfo::warnings`)
+    let warnings = crate::session::mesh_warnings(topo, i.volume_mm3, i.size_mm, l);
+    if !warnings.is_empty() {
+        blocks.push(block(t(T::Warnings), "", warnings.iter().map(|w| row_tone(w, "", true)).collect()));
     }
-    Some(card("model", "Netz", blocks))
+    Some(card("model", t(T::Mesh), blocks))
 }
 
 /// Mulden-Zeile der Lagekarte: Wert der größten Mulde (bei mehreren mit Anzahl, „2 · bis
 /// 2.510 mm³“) in der Farbe ihrer Stufe – dieselbe Stufe wie die Zone der Halt-Karte
 /// (`RiskThresholds`, eine Zone je Mulde, die größte bestimmt die Farbe).
-fn pocket_row(label: &str, values: &[f32], unit: &str, level: impl Fn(f32) -> Level) -> Value {
+fn pocket_row(label: &str, values: &[f32], unit: &str, lang: Lang, level: impl Fn(f32) -> Level) -> Value {
     let max = values.iter().copied().fold(0.0, f32::max);
     let text = match values.len() {
-        0 => "keine".to_owned(),
-        1 => format!("{} {unit}", de(max, 0)),
-        k => format!("{} · bis {} {unit}", n(k), de(max, 0)),
+        0 => T::None.of(lang).to_owned(),
+        1 => format!("{} {unit}", lang.num(max, 0)),
+        k => format!("{} · {} {} {unit}", lang.int(k), T::UpTo.of(lang), lang.num(max, 0)),
     };
     row_level(label, text, if values.is_empty() { Level::Green } else { level(max) })
 }
@@ -119,6 +208,8 @@ fn thresholds(s: &Session) -> RiskThresholds {
 /// Reiter Ausrichten: aktuelle Lage (Analyse) und Lagevorschläge. Saugnapf, Harzfalle,
 /// Hohlraum und Abzugsfläche mit Wert und in der Stufe der Halt-Karte.
 pub fn orient(s: &Session) -> Option<Value> {
+    let l = s.lang;
+    let t = |x: T| x.of(l);
     let th = thresholds(s);
     let mut blocks = Vec::new();
     let mut active = None;
@@ -127,18 +218,18 @@ pub fn orient(s: &Session) -> Option<Value> {
         let area = |p: &[analyze::Pocket]| p.iter().map(|p| p.max_area_mm2).collect::<Vec<_>>();
         let volume = |p: &[analyze::Pocket]| p.iter().map(|p| p.volume_mm3).collect::<Vec<_>>();
         let mut b = block(
-            format!("Lage A · {}", rot(a.rotation_deg)),
-            if s.preview { "Vorschau" } else { "aktiv" },
+            format!("{} A · {}", t(T::Placement), rot_in(a.rotation_deg, l)),
+            t(if s.preview { T::Preview } else { T::Current }),
             vec![
-                row("Höhe", format!("{} mm", de(a.size_mm[2], 1))),
-                row("Stützfläche", format!("{} mm²", de(a.overhang.area_mm2, 0))),
-                row_tone("Inseln", n(a.islands.count), a.islands.count > 0),
-                pocket_row("Saugnäpfe", &area(&a.suction_cups), "mm²", |x| th.suction_level(x)),
-                pocket_row("Harzfallen", &volume(&a.resin_traps), "mm³", |x| th.resin_trap_level(x)),
-                pocket_row("Geschlossene Hohlräume", &volume(&a.closed_cavities), "mm³", |x| th.closed_void_level(x)),
+                row(t(T::Height), format!("{} mm", l.num(a.size_mm[2], 1))),
+                row(t(T::SupportArea), format!("{} mm²", l.num(a.overhang.area_mm2, 0))),
+                row_tone(t(T::Islands), l.int(a.islands.count), a.islands.count > 0),
+                pocket_row(t(T::SuctionCups), &area(&a.suction_cups), "mm²", l, |x| th.suction_level(x)),
+                pocket_row(t(T::ResinTraps), &volume(&a.resin_traps), "mm³", l, |x| th.resin_trap_level(x)),
+                pocket_row(t(T::ClosedCavities), &volume(&a.closed_cavities), "mm³", l, |x| th.closed_void_level(x)),
                 row_level(
-                    "Max. Abzugsfläche",
-                    format!("{} mm²", de(a.cross_section.max_peel_area_mm2, 0)),
+                    t(T::MaxPeel),
+                    format!("{} mm²", l.num(a.cross_section.max_peel_area_mm2, 0)),
                     th.peel_level(a.cross_section.max_peel_area_mm2),
                 ),
             ],
@@ -158,49 +249,52 @@ pub fn orient(s: &Session) -> Option<Value> {
             if v > 0.0 { vec![v] } else { Vec::new() }
         };
         let mut rows = vec![
-            row("Höhe", format!("{} mm", de(m.height_mm, 0))),
-            row("Stützfläche", format!("{} mm²", de(m.overhang_mm2, 0))),
-            row("Inseln", n(m.islands)),
-            pocket_row("Saugnäpfe", &top(m.max_suction_mm2, m.suction_mm2), "mm²", |x| th.suction_level(x)),
-            pocket_row("Harzfallen", &top(m.max_resin_trap_mm3, m.resin_trap_mm3), "mm³", |x| th.resin_trap_level(x)),
+            row(t(T::Height), format!("{} mm", l.num(m.height_mm, 0))),
+            row(t(T::SupportArea), format!("{} mm²", l.num(m.overhang_mm2, 0))),
+            row(t(T::Islands), l.int(m.islands)),
+            pocket_row(t(T::SuctionCups), &top(m.max_suction_mm2, m.suction_mm2), "mm²", l, |x| th.suction_level(x)),
+            pocket_row(t(T::ResinTraps), &top(m.max_resin_trap_mm3, m.resin_trap_mm3), "mm³", l, |x| th.resin_trap_level(x)),
         ];
         // Hohlräume hängen nicht von der Lage ab: nur nennen, wenn es welche gibt
         let cavity = top(m.max_closed_cavity_mm3, m.closed_cavity_mm3);
         if !cavity.is_empty() {
-            rows.push(pocket_row("Geschlossene Hohlräume", &cavity, "mm³", |x| th.closed_void_level(x)));
+            rows.push(pocket_row(t(T::ClosedCavities), &cavity, "mm³", l, |x| th.closed_void_level(x)));
         }
-        rows.push(row_level("Max. Abzugsfläche", format!("{} mm²", de(m.max_peel_area_mm2, 0)), th.peel_level(m.max_peel_area_mm2)));
-        blocks.push(block(format!("Lage {} · {}", letter(blocks.len()), rot(o.rotation_deg)), &format!("Rang {}", o.rank), rows));
+        rows.push(row_level(t(T::MaxPeel), format!("{} mm²", l.num(m.max_peel_area_mm2, 0)), th.peel_level(m.max_peel_area_mm2)));
+        let head = format!("{} {} · {}", t(T::Placement), letter(blocks.len()), rot_in(o.rotation_deg, l));
+        blocks.push(block(head, &format!("{} {}", t(T::Rank), o.rank), rows));
     }
-    (!blocks.is_empty()).then(|| card("orient", "Lagevorschläge", blocks))
+    (!blocks.is_empty()).then(|| card("orient", t(T::Placements), blocks))
 }
 
 /// Reiter Stützen: „Halt“ – immer in dieser Reihenfolge und mit denselben Bezeichnungen wie
 /// die Halt-Karte von ORSA (`interface/cards.rs`, `supports_result`):
 /// 1. „Stützen“: Anzahl, davon selbst gesetzt, längste Stütze, auf dem Modell, Inseln, Sichtflächen;
 /// 2. „Risiken“: Tag + Top-3 in Alltagssprache (Texte und Auswahl der Engine,
-///    `RiskMap::summary_de` – Stützen- und Analyse-Risiken wie Saugnapf, Hohlraum, Harzfalle);
+///    `RiskMap::summary_levels` – Stützen- und Analyse-Risiken wie Saugnapf, Hohlraum, Harzfalle);
 /// 3. „Details“ (zugeklappt): Halt-Quote, Gesamthöhe, Raft, Kräfte, übrige Hinweise.
 ///
 /// Jede Kennzahl genau einmal; Hinweise des Reports, die schon als Zeile dastehen, entfallen.
 /// Der Tag verspricht keinen Druckerfolg („Keine Risiken erkannt · unkalibriert“).
 pub fn supports(s: &Session) -> Option<Value> {
+    let l = s.lang;
+    let t = |x: T| x.of(l);
     let r = s.support_report.as_ref()?;
     let open = r.unsupported_islands.len();
     let own = s.supports.as_ref().map_or(0, |set| set.supports.iter().filter(|x| x.locked).count());
-    let mut rows = vec![row("Anzahl", n(r.count))];
+    let mut rows = vec![row(t(T::Count), l.int(r.count))];
     if own > 0 {
-        rows.push(row("davon selbst gesetzt", n(own)));
+        rows.push(row(t(T::OwnSupports), l.int(own)));
     }
-    rows.push(row_tone("Längste Stütze", format!("{} mm", de(r.max_support_length_mm, 0)), r.max_support_length_mm >= 40.0));
+    rows.push(row_tone(t(T::LongestSupport), format!("{} mm", l.num(r.max_support_length_mm, 0)), r.max_support_length_mm >= 40.0));
     if r.on_model > 0 {
-        rows.push(row("Landen auf dem Modell", n(r.on_model)));
+        rows.push(row(t(T::OnModel), l.int(r.on_model)));
     }
-    rows.push(row_tone("Inseln ohne Halt", n(open), open > 0));
+    rows.push(row_tone(t(T::IslandsWithoutHold), l.int(open), open > 0));
     if r.contacts_on_cosmetic > 0 {
-        rows.push(row_tone("Kontakte auf Sichtflächen", n(r.contacts_on_cosmetic), true));
+        rows.push(row_tone(t(T::ContactsOnVisible), l.int(r.contacts_on_cosmetic), true));
     }
-    let mut blocks = vec![block("Stützen", "", rows)];
+    let mut blocks = vec![block(t(T::Supports), "", rows)];
 
     let mut hold_shown = false;
     let mut kinds_shown = Vec::new();
@@ -211,25 +305,26 @@ pub fn supports(s: &Session) -> Option<Value> {
         kinds_shown = zones.iter().map(|z| z.kind).collect();
         hold_shown = kinds_shown.contains(&RiskKind::Hold);
         // je Risiko-Zeile die Stufe (Rot „bad“, Gelb „warn“) samt Ampelpunkt; „Weitere Risiken“ normal
-        let rows: Vec<Value> = (m.summary_levels_de(3).into_iter())
+        let rows: Vec<Value> = (m.summary_levels(3, l).into_iter())
             .map(|(level, [a, b])| match level {
                 Some(level) => risk_row(&a, b, level),
                 None => row(&a, b),
             })
             .collect();
         debug_assert_eq!(rows.iter().filter(|r| r.get(3).is_some()).count(), shown);
-        blocks.push(block("Risiken", &m.tag(), rows));
+        blocks.push(block(t(T::Risks), &m.tag_in(l), rows));
     }
 
     let mut details = Vec::new();
     if let (Some(q), Some(m)) = (r.min_hold_pct, &s.risks)
         && !hold_shown
     {
-        details.push(row_tone("Halt-Quote (min.)", format!("{} % (Ziel {} %)", de(q, 2), de(m.q_min_pct, 1)), q < m.q_min_pct));
+        let text = format!("{} % ({} {} %)", l.num(q, 2), t(T::Target), l.num(m.q_min_pct, 1));
+        details.push(row_tone(t(T::HoldRatio), text, q < m.q_min_pct));
     }
-    details.push(row("Gesamthöhe", format!("{} mm", de(r.total_height_mm, 1))));
+    details.push(row(t(T::TotalHeight), format!("{} mm", l.num(r.total_height_mm, 1))));
     if let Some([x, y]) = r.raft_size_mm {
-        details.push(row("Raft", format!("{} × {} mm", de(x, 0), de(y, 0))));
+        details.push(row(t(T::Raft), format!("{} × {} mm", l.num(x, 0), l.num(y, 0))));
     }
     // Werte der Analyse der Risikokarte (gleiche Lage wie die Stützen); steht die Kennzahl schon
     // unter „Risiken“, nicht noch einmal
@@ -238,24 +333,25 @@ pub fn supports(s: &Session) -> Option<Value> {
         if !kinds_shown.contains(&RiskKind::SuctionCup) {
             let suction: f32 = a.suction_cups.iter().map(|p| p.max_area_mm2).fold(0.0, f32::max);
             details.push(row_level(
-                "Saugnäpfe",
-                if a.suction_cups.is_empty() { "keine".into() } else { format!("{} mm²", de(suction, 0)) },
+                t(T::SuctionCups),
+                if a.suction_cups.is_empty() { t(T::None).into() } else { format!("{} mm²", l.num(suction, 0)) },
                 th.suction_level(suction),
             ));
         }
         if !kinds_shown.contains(&RiskKind::PeelArea) {
             let peel = a.cross_section.max_peel_area_mm2;
-            details.push(row_level("Max. Abzugsfläche", format!("{} mm²", de(peel, 0)), th.peel_level(peel)));
+            details.push(row_level(t(T::MaxPeel), format!("{} mm²", l.num(peel, 0)), th.peel_level(peel)));
         }
     }
     details.extend(r.warnings.iter().filter_map(|w| plain_warning(w)).map(|w| row_tone(&w, "", true)));
-    blocks.push(collapsed("Details", details));
-    Some(card("supports", "Halt", blocks))
+    blocks.push(collapsed(t(T::Details), details));
+    Some(card("supports", t(T::Hold), blocks))
 }
 
 /// Hinweis des Stützen-Reports für die Karte: `None`, wenn die Kennzahl schon als Zeile dasteht
 /// (Inseln, Sichtflächen, längste Stütze, auf dem Modell, Halt-Quote); sonst ohne Werkzeugnamen
-/// und Entwicklerjargon.
+/// und Entwicklerjargon. (Die Hinweise der Engine sind deutsch und stehen alle schon als Zeile da;
+/// übrig bleiben nur fremde, die unübersetzt durchgehen.)
 fn plain_warning(w: &str) -> Option<String> {
     const SHOWN: [&str; 5] = ["ohne Halt", "auf Sichtflächen", "Längste Stütze", "auf dem Modell", "Halt-Quote"];
     if SHOWN.iter().any(|k| w.contains(k)) {
@@ -280,12 +376,13 @@ mod tests {
 
     #[test]
     fn german_numbers() {
-        assert_eq!(de(26.61, 1), "26,6");
-        assert_eq!(de(10360.2, 0), "10.360");
-        assert_eq!(de(1234.56, 2), "1.234,56");
-        assert_eq!(n(2179), "2.179");
+        assert_eq!(Lang::De.num(26.61, 1), "26,6");
+        assert_eq!(Lang::De.num(10360.2, 0), "10.360");
+        assert_eq!(Lang::De.num(1234.56, 2), "1.234,56");
+        assert_eq!(Lang::De.int(2179), "2.179");
         assert_eq!(rot([138.45, -33.0, -75.98]), "138,5° / −33,0° / −76,0°");
         assert_eq!(rot([43.46, 13.71, -0.04]), "43,5° / 13,7° / 0,0°");
+        assert_eq!(rot_in([138.45, -33.0, -75.98], Lang::En), "138.5° / −33.0° / −76.0°");
     }
 
     /// Halt-Karte: Tag ohne Freigabe-Versprechen, Top-3 in Alltagssprache.
@@ -489,12 +586,169 @@ mod tests {
         assert_eq!(find(1, "Geschlossene Hohlräume"), json!(["Geschlossene Hohlräume", "60 mm³", "bad"]));
         assert_eq!(find(1, "Max. Abzugsfläche"), json!(["Max. Abzugsfläche", "1.600 mm²", "warn"]));
         // mehrere Mulden: Anzahl und größte
-        assert_eq!(pocket_row("Saugnäpfe", &[12.0, 60.0], "mm²", |x| RiskThresholds::default().suction_level(x)), json!(["Saugnäpfe", "2 · bis 60 mm²", "bad"]));
+        assert_eq!(pocket_row("Saugnäpfe", &[12.0, 60.0], "mm²", Lang::De, |x| RiskThresholds::default().suction_level(x)), json!(["Saugnäpfe", "2 · bis 60 mm²", "bad"]));
     }
 
     #[test]
     fn empty_session_has_no_cards() {
         let s = Session::default();
         assert!(model(&s).is_none() && orient(&s).is_none() && supports(&s).is_none());
+    }
+
+    /// Sitzungen für die Sprachtests: Becher gekippt mit Analyse, Vorschau, Vorschlägen und
+    /// defektem Netz; dazu Saugnapf, lange Stützen, Abzugsfläche, flache Unterseite, Hohlraum.
+    pub(crate) fn sessions(lang: Lang) -> Vec<Session> {
+        let mut out = Vec::new();
+        // Becher gekippt: Harzfalle; Analyse, Vorschau und ein Vorschlag mit mehreren Mulden
+        let m = testmodels::cup();
+        let rot = [180.0, -45.0, 180.0];
+        let (set, rep) = supportgen::generate(&m, rot, &Default::default(), &Default::default());
+        let mut s = crate::session::tests::with_supports(m.clone(), set, rep);
+        s.analysis = Some(supportgen::risk_analysis(&m, s.supports.as_ref().unwrap()));
+        s.preview = true;
+        let mut metrics: orient::Metrics = serde_json::from_value(json!({
+            "height_mm": 1031.1, "overhang_mm2": 12345.0, "cosmetic_overhang_mm2": 0.0, "flat_down_mm2": 0.0,
+            "islands": 1200, "max_peel_area_mm2": 3600.5, "suction_mm2": 30.0, "resin_trap_mm3": 0.0,
+            "closed_cavity_mm3": 60.0, "fits_plate": true
+        }))
+        .unwrap();
+        metrics.max_suction_mm2 = 20.5;
+        let o = |rank: usize, r: [f32; 3]| orient::Scored {
+            rank,
+            rotation_deg: r,
+            down_dir: [0.0, 0.0, -1.0],
+            score: 1.0,
+            terms: Default::default(),
+            metrics: metrics.clone(),
+            rationale: String::new(),
+        };
+        s.suggestions = Some(vec![o(1, rot), o(2, [12.34, -45.67, 0.0]), o(3, [0.0, 90.0, 0.0])]);
+        s.mesh_info = Some(crate::session::MeshInfo {
+            path: "cup.stl".into(),
+            triangles: 12345,
+            vertices: 6000,
+            size_mm: [1234.5, 0.5, 20.0],
+            volume_mm3: -5.0,
+            surface_mm2: 1.0,
+            topology: meshkit::EdgeReport { watertight: false, boundary_edges: 1234, non_manifold_edges: 2, inconsistent_edges: 3 },
+            warnings: Vec::new(),
+            visible_faces: None,
+        });
+        out.push(s);
+        // Becher aufrecht (Saugnapf), Haken mit langen Stützen, große Platte (Abzugsfläche),
+        // flache Platte (flache Unterseite), Hohlkugel (Hohlraum)
+        for (m, p) in [
+            (testmodels::cup(), supportgen::SupportParams::default()),
+            (testmodels::island_hook(), supportgen::SupportParams { lift_mm: 20.0, ..Default::default() }),
+            (meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::new(120.0, 90.0, 3.0)), Default::default()),
+            (meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::new(40.0, 30.0, 3.0)), Default::default()),
+            (testmodels::hollow_sphere(), Default::default()),
+        ] {
+            let (set, rep) = supportgen::generate(&m, [0.0; 3], &p, &Default::default());
+            out.push(crate::session::tests::with_supports(m, set, rep));
+        }
+        for s in &mut out {
+            s.lang = lang;
+            // ein selbst gesetzter Stütze, damit „davon selbst gesetzt“ erscheint
+            if let Some(x) = s.supports.as_mut().and_then(|set| set.supports.first_mut()) {
+                x.locked = true;
+            }
+        }
+        out
+    }
+
+    /// Oberflächensprache: dieselben Karten (Netz, Lagevorschläge, Halt) deutsch und englisch.
+    /// Englisch ohne deutsche Wörter und Zahlen, gleiche Gestalt (Zeilen, Töne, Punkte), Tags mit
+    /// „ · “ und der Stufe vorn; Deutsch unverändert (Wortlaut der Engine).
+    #[test]
+    fn cards_follow_ui_language() {
+        let all = |l: Lang| -> Vec<Value> {
+            sessions(l).iter().flat_map(|s| [model(s), orient(s), supports(s)]).flatten().collect()
+        };
+        let (de, en) = (all(Lang::De), all(Lang::En));
+        assert_eq!(de.len(), en.len());
+        let titles: Vec<&str> = en.iter().map(|c| c["title"].as_str().unwrap()).collect();
+        for t in ["Mesh", "Placement suggestions", "Hold"] {
+            assert!(titles.contains(&t), "{titles:?}");
+        }
+        for (d, e) in de.iter().zip(&en) {
+            let text = e.to_string();
+            let traces = meshkit::lang::german_traces(&text);
+            assert!(traces.is_empty(), "{traces:?} in {text}");
+            // gleiche Gestalt: Blöcke, Zeilen, Töne und Ampelpunkte, Zustand zugeklappt/aktiv
+            let shape = |c: &Value| -> Vec<(usize, Vec<Value>, Value, Value)> {
+                (c["blocks"].as_array().unwrap().iter())
+                    .map(|b| {
+                        let rows = b["rows"].as_array().unwrap();
+                        (rows.len(), rows.iter().map(|r| json!([r.get(2), r.get(3)])).collect(), b["collapsed"].clone(), b["active"].clone())
+                    })
+                    .collect()
+            };
+            assert_eq!(shape(d), shape(e), "{d}\n{e}");
+            // Tags: Teil vor „ · “ ist die Stufe – auf Englisch die Begriffe der Engine
+            for (bd, be) in d["blocks"].as_array().unwrap().iter().zip(e["blocks"].as_array().unwrap()) {
+                let (td, te) = (bd["tag"].as_str().unwrap(), be["tag"].as_str().unwrap());
+                assert_eq!(td.matches(" · ").count(), te.matches(" · ").count(), "{td} / {te}");
+                if bd["head"] == "Risiken" {
+                    let level = ["Keine Risiken erkannt", "Prüfen", "Kritisch"].iter().position(|l| td.starts_with(l)).unwrap();
+                    assert!(te.starts_with(["No risks found", "Check", "Critical"][level]), "{te}");
+                }
+            }
+        }
+        // Halt-Karte grün: „No risks found · uncalibrated“
+        let mut s = Session::default();
+        s.lang = Lang::En;
+        let m = testmodels::cube();
+        let (set, rep) = supportgen::generate(&m, [0.0; 3], &Default::default(), &Default::default());
+        s.risks = Some(supportgen::risks_full(&m, &set, &rep, &Default::default()));
+        (s.mesh, s.supports, s.support_report) = (Some(m), Some(set), Some(rep));
+        let c = supports(&s).unwrap();
+        assert_eq!(c["blocks"][1]["tag"], "No risks found · uncalibrated");
+        assert_eq!(c["blocks"][1]["head"], "Risks");
+        // Zahlen englisch
+        let orient_en = en.iter().find(|c| c["tab"] == "orient").unwrap().to_string();
+        assert!(orient_en.contains("12,345 mm²") && orient_en.contains("Placement B · 12.3° / −45.7° / 0.0°"), "{orient_en}");
+        assert!(orient_en.contains("\"Rank 2\"") && orient_en.contains("\"Preview\""), "{orient_en}");
+        let model_en = en.iter().find(|c| c["tab"] == "model").unwrap().to_string();
+        assert!(model_en.contains("\"1,234\"") && model_en.contains("1,234.5 mm") && model_en.contains("\"open\""), "{model_en}");
+        // Deutsch wie bisher
+        let model_de = de.iter().find(|c| c["tab"] == "model").unwrap().to_string();
+        assert!(model_de.contains("\"Netz\"") && model_de.contains("1.234,5 mm") && model_de.contains("Nicht wasserdicht (1234 offene"), "{model_de}");
+    }
+
+    /// Vorher/Nachher der Löcher (Vorschau in ORSA, Ergebnis von add_holes) in beiden Sprachen.
+    #[test]
+    fn hole_effects_follow_ui_language() {
+        use analyze::Pocket;
+        let cube = testmodels::cube();
+        let mut before = analyze::analyze(&cube, [0.0; 3], &analyze::AnalysisParams::default(), &analyze::Cosmetic::default());
+        let mut after = before.clone();
+        let at = |x: f32, area: f32, volume: f32| Pocket { z_from_mm: 2.0, z_to_mm: 8.0, max_area_mm2: area, volume_mm3: volume, centroid_mm: [x, 0.0], becomes_closed: false };
+        before.suction_cups = vec![at(0.0, 313.0, 2000.0), at(300.0, 25.0, 100.0), at(500.0, 60.0, 300.0)];
+        before.resin_traps = vec![at(100.0, 100.0, 2510.0), at(400.0, 400.0, 1_234_567.0)];
+        before.closed_cavities = vec![at(200.0, 100.0, 800.0)];
+        after.suction_cups = vec![at(500.0, 9.4, 30.0)];
+        after.resin_traps = vec![at(100.0, 100.0, 640.0), at(200.0, 100.0, 300.0), at(400.0, 400.0, 12_345.0)];
+        after.closed_cavities = Vec::new();
+        let hole = |id: u32, x: f32, d: f32| holes::Hole { id, at_mm: [x, 0.0, -1.0], dir: [0.0, 0.0, 1.0], diameter_mm: d, depth_mm: 5.0, purpose: holes::HolePurpose::Drain };
+        let list = [hole(1, 0.0, 3.0), hole(2, 100.0, 2.5), hole(3, 200.0, 3.0), hole(4, 200.0, 3.0), hole(5, 400.0, 2.0), hole(6, 500.0, 2.0)];
+        let de = holes::zone_effects(&before, &after, &list);
+        let en = holes::zone_effects_in(&before, &after, &list, Lang::En);
+        assert_eq!(de, holes::zone_effects_in(&before, &after, &list, Lang::De));
+        assert_eq!(de.len(), en.len());
+        for (d, e) in de.iter().zip(&en) {
+            assert_eq!((d.preview_text.clone(), d.result_text.clone()), d.texts(Lang::De));
+            let text = format!("{} | {}", e.preview_text, e.result_text);
+            assert!(meshkit::lang::german_traces(&text).is_empty(), "{text}");
+            assert_eq!(e.clone().localized(Lang::De), *d);
+        }
+        let all: Vec<String> = en.iter().flat_map(|e| [e.preview_text.clone(), e.result_text.clone()]).collect();
+        assert!(all.iter().any(|t| t == "Suction cup 313 mm² → none"), "{all:?}");
+        assert!(all.iter().any(|t| t.contains("1,234,567")), "{all:?}");
+        assert!(all.iter().any(|t| t.ends_with("– Hole too small?")), "{all:?}");
+        assert!(all.iter().any(|t| t == "Suction cup fixed – 1 hole Ø 3 mm"), "{all:?}");
+        let two = holes::ZoneEffect { holes: vec![1, 2], diameter_mm: 2.5, ..de[0].clone() };
+        assert_eq!(two.texts(Lang::En).1, "Suction cup fixed – 2 holes Ø 2.5 mm");
+        assert_eq!(two.texts(Lang::De).1, "Saugnapf behoben – 2 Löcher Ø 2,5 mm");
     }
 }
