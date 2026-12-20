@@ -215,20 +215,27 @@ impl Current {
 }
 
 /// Name des Konfigurationsordners der ORSA-GUI unter dem Systemordner (macOS:
-/// `~/Library/Application Support/ORSA`).
+/// `~/Library/Application Support/ORSA`, Windows: `%APPDATA%\ORSA`, Linux: `~/.config/ORSA`).
 pub const CONFIG_DIR_NAME: &str = "ORSA";
 /// Früherer Ordner (mslicer); gilt, solange ORSA noch nicht gestartet wurde.
 pub const LEGACY_CONFIG_DIR_NAME: &str = "mslicer";
 
 /// Konfigurationsordner der ORSA-GUI (Harzprofile `resins/`, Auswahl `mslicer-ai/current.toml`):
-/// `ORSA_CONFIG_DIR` bzw. `MSLICER_CONFIG_DIR`, sonst Systemstandard + `ORSA`; gibt es den noch
-/// nicht, aber den früheren Ordner von mslicer, dann diesen.
+/// `ORSA_CONFIG_DIR` bzw. `MSLICER_CONFIG_DIR`, sonst Systemordner (wie die App: `ORSA_CONFIG_HOME`
+/// oder `dirs::config_dir()`) + `ORSA`; gibt es den noch nicht, aber den früheren Ordner von
+/// mslicer, dann diesen.
 pub fn config_dir() -> Option<std::path::PathBuf> {
     let env = ["ORSA_CONFIG_DIR", "MSLICER_CONFIG_DIR"]
         .iter()
         .find_map(|v| std::env::var_os(v).filter(|d| !d.is_empty()))
         .map(std::path::PathBuf::from);
-    env.or_else(|| Some(config_dir_in(&dirs::config_dir()?)))
+    let base = || {
+        std::env::var_os("ORSA_CONFIG_HOME")
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(dirs::config_dir)
+    };
+    env.or_else(|| Some(config_dir_in(&base()?)))
 }
 
 /// Wie [`config_dir`] ohne Umgebungsvariablen, unter `base`.

@@ -1,0 +1,5 @@
+# Einheitlich LF (Windows-Checkouts mit core.autocrlf), Binärdateien unverändert
+* text=auto eol=lf
+*.stl binary
+*.goo binary
+*.png binary

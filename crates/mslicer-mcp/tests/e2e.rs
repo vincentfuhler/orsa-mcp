@@ -87,13 +87,19 @@ impl Drop for Client {
     }
 }
 
+/// Testmodelle einmal je Testlauf schreiben: parallele Tests lesen sonst Dateien, die ein anderer
+/// Test gerade neu schreibt.
 fn testdata() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("mslicer_mcp_e2e");
-    std::fs::create_dir_all(&dir).unwrap();
-    for (n, m) in testmodels::all() {
-        meshkit::stl::write_binary(dir.join(format!("{n}.stl")), &m).unwrap();
-    }
-    dir
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join("mslicer_mcp_e2e");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (n, m) in testmodels::all() {
+            meshkit::stl::write_binary(dir.join(format!("{n}.stl")), &m).unwrap();
+        }
+        dir
+    })
+    .clone()
 }
 
 #[test]

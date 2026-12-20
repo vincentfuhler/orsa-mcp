@@ -455,6 +455,7 @@ fn env_var(name: &str) -> Option<String> {
 /// `<repo>/target/release/orsa-mcp` → `<repo>/../upstream/target/release/…`;
 /// bevorzugt das App-Bundle `ORSA.app` (`scripts/bundle_macos_ai.sh`), dann das frühere
 /// `mslicer-ai.app`, sonst das nackte Binary.
+#[cfg(not(windows))]
 fn default_gui() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let repo = exe.parent()?.parent()?.parent()?;
@@ -462,6 +463,20 @@ fn default_gui() -> Option<PathBuf> {
     let candidates = ["ORSA.app/Contents/MacOS/orsa", "mslicer-ai.app/Contents/MacOS/mslicer"];
     let bundle = candidates.iter().map(|c| rel.join(c)).find(|p| p.exists());
     Some(bundle.unwrap_or_else(|| rel.join("mslicer")))
+}
+
+/// Windows: `orsa.exe` bzw. das Cargo-Binary `mslicer.exe` neben `orsa-mcp.exe` (Installation),
+/// sonst im Entwickler-Layout `<repo>/../upstream/target/release` (wie oben). Nur vorhandene Pfade.
+#[cfg(windows)]
+fn default_gui() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let beside = exe.parent().map(Path::to_path_buf);
+    let dev = exe.ancestors().nth(4).map(|p| p.join("upstream").join("target").join("release"));
+    beside
+        .into_iter()
+        .chain(dev)
+        .flat_map(|dir| ["orsa.exe", "mslicer.exe"].map(|n| dir.join(n)))
+        .find(|p| p.is_file())
 }
 
 #[cfg(test)]

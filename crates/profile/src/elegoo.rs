@@ -13,6 +13,28 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_SATELLITE: &str =
     "/Applications/ELEGOO SatelLite.app/Contents/Resources/resources/resin/material";
 
+/// Harzdaten der installierten SatelLite. macOS: [`DEFAULT_SATELLITE`]. Windows (Electron-Layout,
+/// ungeprüft): `<Installation>\resources\resources\resin\material` unter `%ProgramFiles%` bzw.
+/// `%LOCALAPPDATA%\Programs`; der erste vorhandene Ordner, sonst der unter `%ProgramFiles%`.
+pub fn default_satellite_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let rel = Path::new("ELEGOO SatelLite").join("resources").join("resources").join("resin").join("material");
+        let bases = [
+            std::env::var_os("ProgramFiles").map(PathBuf::from),
+            std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs")),
+        ];
+        let candidates: Vec<PathBuf> = bases.into_iter().flatten().map(|b| b.join(&rel)).collect();
+        if let Some(found) = candidates.iter().find(|p| p.is_dir()) {
+            return found.clone();
+        }
+        if let Some(first) = candidates.into_iter().next() {
+            return first;
+        }
+    }
+    PathBuf::from(DEFAULT_SATELLITE)
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ImportReport {
     pub printer: String,

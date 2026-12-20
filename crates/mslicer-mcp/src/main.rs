@@ -1187,6 +1187,8 @@ live im ORSA-Fenster, inkl. Protokoll unten rechts.")]
 )]
 impl ServerHandler for Server {}
 
+/// Version der SatelLite-Installation (nur macOS: Info.plist; sonst unbekannt).
+#[cfg(target_os = "macos")]
 fn satellite_version() -> Option<String> {
     let out = std::process::Command::new("defaults")
         .args(["read", "/Applications/ELEGOO SatelLite.app/Contents/Info.plist", "CFBundleShortVersionString"])
@@ -1196,6 +1198,11 @@ fn satellite_version() -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
+#[cfg(not(target_os = "macos"))]
+fn satellite_version() -> Option<String> {
+    None
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -1203,7 +1210,7 @@ async fn main() -> anyhow::Result<()> {
         let printer = args.get(i + 1).cloned().unwrap_or_else(|| "ELEGOO Saturn 4 Ultra 16K".into());
         let dir = profile::config_dir().ok_or_else(|| anyhow::anyhow!("ORSA-Konfigurationsordner unbekannt"))?;
         let report = profile::elegoo::import(
-            std::path::Path::new(profile::elegoo::DEFAULT_SATELLITE),
+            &profile::elegoo::default_satellite_dir(),
             &printer,
             &dir.join("resins"),
             satellite_version().as_deref(),

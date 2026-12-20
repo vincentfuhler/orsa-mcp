@@ -687,8 +687,12 @@ mod tests {
     /// Praxisfehler: `island_hook` in Rang-1-Lage bekam 1 Stütze (θ_krit 40°).
     #[test]
     fn island_hook_rank1_gets_many_supports() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/island_hook.stl");
-        let m = meshkit::stl::read(path).unwrap();
+        // wie `testdata/island_hook.stl` (testmodels), aber selbst erzeugt: frischer Checkout/CI
+        // hat kein testdata/; über die Datei gelesen, damit das Netz verschweißt ist wie dort
+        let path = std::env::temp_dir().join(format!("supportgen_island_hook_{}.stl", std::process::id()));
+        meshkit::stl::write_binary(&path, &testmodels::island_hook()).unwrap();
+        let m = meshkit::stl::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
         let p = Preset::Normal.params();
         assert_eq!(p.critical_angle_deg, 40.0);
         let (set, r) = generate(&m, [138.45, -33.01, -75.98], &p, &Cosmetic::default());
