@@ -10,6 +10,10 @@ resolution_px = [15120, 6230]
 build_volume_mm = [211.68, 118.37, 220.0]
 pixel_size_um_claimed = [14.0, 19.0]
 tilting_vat = true
+# Firmware V1.5.7 ändert bei per_layer_settings = true die Z-Höhe nie (bleibt 0.0); ELEGOO
+# SatelLite schreibt false und den Druckernamen. Wie `goo_per_layer = false` in ORSAs printers.toml.
+goo_per_layer_settings = false
+goo_printer_name = "ELEGOO Saturn 4 Ultra 16K"
 
 [exposure]
 # PLATZHALTER – resin-abhängig. Vor dem ersten echten Druck mit einem Belichtungstest

@@ -32,6 +32,19 @@ pub struct Printer {
     pub pixel_size_um_claimed: Option<[f32; 2]>,
     #[serde(default)]
     pub tilting_vat: bool,
+    /// .goo: `per_layer_settings` im Dateikopf (Standard `true` wie mslicer). Die Firmware des
+    /// Saturn 4 Ultra 16K (V1.5.7) ändert bei `true` die Z-Höhe nie – dort `false` (wie ELEGOO
+    /// SatelLite; Quelle in ORSA: `goo_per_layer` in assets/printers.toml).
+    #[serde(default = "d_true")]
+    pub goo_per_layer_settings: bool,
+    /// .goo: `printer_name`/`printer_type` im Dateikopf („ELEGOO Saturn 4 Ultra 16K“, höchstens
+    /// 32 Byte); ohne Angabe der mslicer-Standard.
+    #[serde(default)]
+    pub goo_printer_name: Option<String>,
+}
+
+fn d_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -175,6 +188,13 @@ pub struct Current {
     /// Oberflächensprache von ORSA (`"de"` bzw. `"en"`); `None`: ältere ORSA – dann Deutsch.
     #[serde(default)]
     pub ui_language: Option<String>,
+    /// .goo-Kopf für den gewählten Drucker (siehe [`Printer::goo_per_layer_settings`]); fehlt
+    /// (ältere ORSA): `true`.
+    #[serde(default)]
+    pub goo_per_layer_settings: Option<bool>,
+    /// .goo-Kopf: Druckername (siehe [`Printer::goo_printer_name`]).
+    #[serde(default)]
+    pub goo_printer_name: Option<String>,
 }
 
 impl Current {
@@ -299,6 +319,8 @@ pub fn from_current(config_dir: &Path, cur: &Current) -> Result<(Profile, Vec<St
             build_volume_mm: cur.build_volume_mm,
             pixel_size_um_claimed: None,
             tilting_vat: false,
+            goo_per_layer_settings: cur.goo_per_layer_settings.unwrap_or(true),
+            goo_printer_name: cur.goo_printer_name.clone().filter(|n| !n.trim().is_empty()),
         },
         exposure: resin.exposure(),
     };
@@ -349,6 +371,28 @@ mod tests {
         assert!((p.exposure.exposure_s - 2.5).abs() < 1e-6);
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert_eq!(p.printer.format, "goo", "ohne output_format: .goo");
+        // ältere ORSA ohne .goo-Kopfangaben: mslicer-Standard
+        assert!(p.printer.goo_per_layer_settings && p.printer.goo_printer_name.is_none());
+
+        // ORSA meldet den .goo-Kopf des gewählten Druckers (Saturn 4 Ultra 16K)
+        let mut cur = Current::load(&dir).unwrap();
+        cur.goo_per_layer_settings = Some(false);
+        cur.goo_printer_name = Some("ELEGOO Saturn 4 Ultra 16K".into());
+        let (p, _) = from_current(&dir, &cur).unwrap();
+        assert!(!p.printer.goo_per_layer_settings);
+        assert_eq!(p.printer.goo_printer_name.as_deref(), Some("ELEGOO Saturn 4 Ultra 16K"));
+    }
+
+    /// .goo-Kopf: Saturn-Profil schreibt `per_layer_settings = false`; Profile ohne Angabe `true`.
+    #[test]
+    fn goo_header_fields() {
+        let p = Profile::from_toml(S4U).unwrap();
+        assert!(!p.printer.goo_per_layer_settings);
+        assert_eq!(p.printer.goo_printer_name.as_deref(), Some("ELEGOO Saturn 4 Ultra 16K"));
+        let plain = S4U.replace("goo_per_layer_settings = false\n", "").replace("goo_printer_name = \"ELEGOO Saturn 4 Ultra 16K\"\n", "");
+        assert_ne!(plain, S4U);
+        let p = Profile::from_toml(&plain).unwrap();
+        assert!(p.printer.goo_per_layer_settings && p.printer.goo_printer_name.is_none());
     }
 
     /// `output_format` aus current.toml: übernommen; fehlt/leer → goo; nicht unterstützt bzw.

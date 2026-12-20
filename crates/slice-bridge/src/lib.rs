@@ -6,7 +6,7 @@ use image::RgbaImage;
 use meshkit::Mesh;
 use mslicer_common::{
     progress::Progress,
-    serde::{DynamicSerializer, SliceDeserializer},
+    serde::{DynamicSerializer, SizedString, SliceDeserializer},
     slice::{
         ExposureConfig, Height, SliceConfig, SliceMode, SlicedFile, Supersample,
         format::{CtbFormat, RasterFormat},
@@ -16,7 +16,7 @@ use mslicer_common::{
 use mslicer_slicer::{
     geometry::{bounds::Bounds3D, mesh::Mesh as MsMesh},
     slicer::{Slicer, SlicerModel},
-    util::export_raster,
+    util::{encode_raster_layers, export_raster},
 };
 use nalgebra::{Vector2, Vector3};
 use profile::Profile;
@@ -169,7 +169,10 @@ pub fn slice(meshes: &[&Mesh], profile: &Profile, offset_mm: [f32; 2], out: &Pat
     let resin_ml = voxels as f32 * px_area * profile.exposure.layer_height_mm / 1000.0;
     let print_time = cfg.print_time(n_layers);
 
-    let mut file = export_raster(&Progress::new(), &cfg, layers, voxels, fmt);
+    let mut file: Box<dyn SlicedFile + Send + Sync> = match fmt {
+        RasterFormat::Goo => Box::new(goo_file(&cfg, layers, &profile.printer)),
+        _ => export_raster(&Progress::new(), &cfg, layers, voxels, fmt),
+    };
     // ctb braucht ein Vorschaubild (sonst Division durch null in mslicer): ohne eigenes ein leeres
     match preview {
         Some(p) => file.set_preview(p),
@@ -206,6 +209,24 @@ pub fn slice(meshes: &[&Mesh], profile: &Profile, offset_mm: [f32; 2], out: &Pat
         verified,
         warnings,
     })
+}
+
+/// .goo wie `export_raster`, Kopf nach dem Drucker: `per_layer_settings` (Saturn 4 Ultra 16K:
+/// `false`, sonst bleibt Z bei 0.0) und Druckername (höchstens 32 Byte, an einer Zeichengrenze
+/// gekürzt).
+fn goo_file(cfg: &SliceConfig, layers: Vec<mslicer_common::slice::Layer>, printer: &profile::Printer) -> mslicer_goo::File {
+    let encoded = encode_raster_layers::<mslicer_goo::LayerEncoder, _, _>(&Progress::new(), cfg, layers);
+    let mut file = mslicer_goo::File::from_layers(cfg, encoded);
+    file.header.per_layer_settings = printer.goo_per_layer_settings;
+    if let Some(name) = &printer.goo_printer_name {
+        let mut end = name.len().min(32);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        file.header.printer_name = SizedString::new(&name.as_bytes()[..end]);
+        file.header.printer_type = SizedString::new(&name.as_bytes()[..end]);
+    }
+    file
 }
 
 /// Liest die geschriebene Datei mit dem goo-Decoder neu ein.
@@ -245,6 +266,44 @@ mod tests {
         assert!((r.max_layer_area_mm2 - 400.0).abs() < 2.0, "{}", r.max_layer_area_mm2);
         assert!((r.resin_ml - 8.0).abs() < 0.1, "{}", r.resin_ml);
         assert!(slice(&[&m], &p, [100.0, 0.0], &out, None).is_err(), "außerhalb der Plattform");
+    }
+
+    fn read_goo(path: &Path) -> mslicer_goo::File {
+        let raw = std::fs::read(path).unwrap();
+        mslicer_goo::File::deserialize(&mut SliceDeserializer::new(&raw)).unwrap()
+    }
+
+    /// Saturn 4 Ultra 16K: .goo mit `per_layer_settings = false` (Firmware V1.5.7 bliebe sonst
+    /// bei Z = 0.0) und Druckername wie SatelLite; Schicht-Z steigt bis Schichtzahl × Schichthöhe.
+    /// Ohne Angabe (anderer Drucker) bleibt der mslicer-Standard `true`.
+    #[test]
+    fn goo_header_per_printer() {
+        let mut p = Profile::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../../profiles/elegoo-saturn-4-ultra-16k.toml")).unwrap();
+        assert!(!p.printer.goo_per_layer_settings);
+        let (m, _) = testmodels::cube().oriented([0.0; 3]);
+        let dir = std::env::temp_dir().join(format!("slice_bridge_goo_header_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("s4u.goo");
+        let r = slice(&[&m], &p, [0.0, 0.0], &out, None).unwrap();
+        let goo = read_goo(&out);
+        assert!(!goo.header.per_layer_settings);
+        assert_eq!(goo.header.printer_name.to_string(), "ELEGOO Saturn 4 Ultra 16K");
+        assert_eq!(goo.header.printer_type.to_string(), "ELEGOO Saturn 4 Ultra 16K");
+        let z: Vec<f32> = goo.layers.iter().map(|l| l.layer_position_z.raw()).collect();
+        assert_eq!(z.len(), r.layers as usize);
+        assert!(z[0] > 0.0 && z.windows(2).all(|w| w[1] > w[0]), "{z:?}");
+        let top = r.layers as f32 * p.exposure.layer_height_mm;
+        assert!((z[z.len() - 1] - top).abs() < 1e-3, "{} != {top}", z[z.len() - 1]);
+
+        // anderer Drucker ohne Angaben (Standardwerte, siehe profile-Tests; kleineres Panel)
+        (p.printer.resolution_px, p.printer.build_volume_mm) = ([1620, 2560], [82.62, 130.56, 160.0]);
+        (p.printer.goo_per_layer_settings, p.printer.goo_printer_name) = (true, None);
+        let out = dir.join("other.goo");
+        slice(&[&m], &p, [0.0, 0.0], &out, None).unwrap();
+        let goo = read_goo(&out);
+        assert!(goo.header.per_layer_settings);
+        assert_eq!(goo.header.printer_name.to_string(), "standard");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Andere Formate des Druckers: .ctb (v5/v4) und .nanodlp werden geschrieben (ohne
