@@ -104,6 +104,48 @@ struct SelectResinArgs {
     name: String,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TankCleaningArgs {
+    /// Reiter des Dialogs: 1 = Griff drucken (noch keiner da), 2 = Tank reinigen (Griff liegt
+    /// schon auf der Platte oder ist gedruckt). Ohne Angabe wählt ORSA.
+    tab: Option<u8>,
+}
+
+/// Griff zur Tankreinigung (für `insert_tank_grip` und als Aktion einer `ask_choice`-Option).
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize, schemars::JsonSchema)]
+struct TankGripArgs {
+    /// Breite in mm (ab 40; höchstens Bildschirmbreite − 20). Ohne Angabe: passend zum Drucker
+    /// in ORSA (ohne Drucker 80).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    width_mm: Option<f32>,
+    /// Anzahl Griffe 1–4 (Standard 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<u8>,
+}
+
+impl TankGripArgs {
+    /// Grobe Prüfung vor dem Senden (die Höchstbreite kennt nur ORSA).
+    fn check(&self) -> anyhow::Result<()> {
+        if let Some(c) = self.count {
+            anyhow::ensure!((1..=4).contains(&c), "count muss 1–4 sein, nicht {c}");
+        }
+        if let Some(w) = self.width_mm {
+            anyhow::ensure!(w.is_finite() && w >= 40.0, "width_mm muss mindestens 40 mm sein, nicht {w}");
+        }
+        Ok(())
+    }
+}
+
+/// Aktion einer Antwortoption: Name ohne Wert oder Griff einfügen.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+enum ChoiceAction {
+    /// "apply_hole_preview", "discard_hole_preview", "choose_printer" oder "open_tank_cleaning"
+    Named(String),
+    /// {"insert_tank_grip": {width_mm?, count?}} – Klick = Zustimmung, ORSA fügt den Griff selbst ein
+    Grip { insert_tank_grip: TankGripArgs },
+}
+
 /// Antwortoption: Text oder Objekt mit Aktion.
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
@@ -114,12 +156,15 @@ enum ChoiceOption {
     /// `mslicer_resins`, `select_printer` = Druckername aus `mslicer_printers` – ORSA setzt Harz
     /// bzw. Drucker beim Klick selbst. `action`: "apply_hole_preview" (ORSA bohrt die
     /// Loch-Vorschau), "discard_hole_preview" (verwirft sie), "choose_printer" (öffnet ORSAs
-    /// Druckerauswahl, z. B. für „Anderer …“).
+    /// Druckerauswahl, z. B. für „Anderer …“), "open_tank_cleaning" (öffnet den Dialog
+    /// Tankreinigung) oder {"insert_tank_grip": {width_mm?, count?}} (Klick = Zustimmung, ORSA
+    /// fügt den Griff zur Tankreinigung selbst ein; gleichwertig: Feld `insert_tank_grip`).
     Detailed {
         label: String,
         select_resin: Option<String>,
         select_printer: Option<String>,
-        action: Option<String>,
+        action: Option<ChoiceAction>,
+        insert_tank_grip: Option<TankGripArgs>,
     },
 }
 
@@ -395,11 +440,33 @@ impl Server {
         f: impl FnOnce(&mut Session) -> anyhow::Result<T> + Send + 'static,
         push: impl FnOnce(&Session, &T) -> Push + Send + 'static,
     ) -> Result<(T, Option<String>), McpError> {
+        self.with_sync_opt(name, false, f, push).await
+    }
+
+    /// Wie [`Self::with_sync`], lehnt aber Werkzeugteile aus ORSA ab (Kalibrierkörper, Griff zur
+    /// Tankreinigung: ohne Stützen, Risikoprüfung und Löcher).
+    async fn with_sync_model<T: Send + 'static>(
+        &self,
+        name: &'static str,
+        f: impl FnOnce(&mut Session) -> anyhow::Result<T> + Send + 'static,
+        push: impl FnOnce(&Session, &T) -> Push + Send + 'static,
+    ) -> Result<(T, Option<String>), McpError> {
+        self.with_sync_opt(name, true, f, push).await
+    }
+
+    async fn with_sync_opt<T: Send + 'static>(
+        &self,
+        name: &'static str,
+        refuse_tool_parts: bool,
+        f: impl FnOnce(&mut Session) -> anyhow::Result<T> + Send + 'static,
+        push: impl FnOnce(&Session, &T) -> Push + Send + 'static,
+    ) -> Result<(T, Option<String>), McpError> {
         self.with_live(
             name,
             move |s, live| {
                 let note = s.sync_from_orsa(live);
-                match f(s) {
+                let r = if refuse_tool_parts { s.refuse_tool_part(live) } else { Ok(()) };
+                match r.and_then(|_| f(s)) {
                     Ok(v) => Ok((v, note)),
                     Err(e) => Err(match note {
                         Some(n) => anyhow::anyhow!("{n} – {e:#}"),
@@ -451,7 +518,7 @@ fn mslicer_name(name: Option<String>, s: &Session) -> Option<String> {
 }
 
 /// Aktionen ohne Wert, die ORSA beim Klick auf eine Antwortoption selbst ausführt.
-const CHOICE_ACTIONS: [&str; 3] = ["apply_hole_preview", "discard_hole_preview", "choose_printer"];
+const CHOICE_ACTIONS: [&str; 4] = ["apply_hole_preview", "discard_hole_preview", "choose_printer", "open_tank_cleaning"];
 
 /// Hinweis im slice-Ergebnis, wenn der Drucker in ORSA nicht bestätigt ist (blockiert nicht).
 const PRINTER_UNCONFIRMED_HINT: &str =
@@ -471,10 +538,10 @@ fn choice_tip_in(a: AskChoiceArgs, lang: Lang) -> anyhow::Result<Value> {
     anyhow::ensure!((2..=6).contains(&a.options.len()), "2–6 Optionen angeben");
     let mut options = Vec::new();
     for o in a.options {
-        let (label, resin, printer, action) = match o {
-            ChoiceOption::Text(t) => (t, None, None, None),
-            ChoiceOption::Detailed { label, select_resin, select_printer, action } => {
-                (label, select_resin, select_printer, action)
+        let (label, resin, printer, action, grip) = match o {
+            ChoiceOption::Text(t) => (t, None, None, None, None),
+            ChoiceOption::Detailed { label, select_resin, select_printer, action, insert_tank_grip } => {
+                (label, select_resin, select_printer, action, insert_tank_grip)
             }
         };
         let label = label.trim().to_owned();
@@ -487,17 +554,29 @@ fn choice_tip_in(a: AskChoiceArgs, lang: Lang) -> anyhow::Result<Value> {
         if let Some(p) = given(printer) {
             actions.push(json!({"select_printer": p}));
         }
+        let (action, grip) = match action {
+            Some(ChoiceAction::Named(a)) => (Some(a), grip),
+            Some(ChoiceAction::Grip { insert_tank_grip }) => {
+                anyhow::ensure!(grip.is_none(), "Option „{label}“: insert_tank_grip nur einmal angeben");
+                (None, Some(insert_tank_grip))
+            }
+            None => (None, grip),
+        };
         if let Some(a) = given(action) {
             anyhow::ensure!(
                 CHOICE_ACTIONS.contains(&a.as_str()),
-                "unbekannte action „{a}“ ({})",
+                "unbekannte action „{a}“ ({}, {{\"insert_tank_grip\":{{…}}}})",
                 CHOICE_ACTIONS.join(", ")
             );
             actions.push(json!(a));
         }
+        if let Some(g) = grip {
+            g.check()?;
+            actions.push(json!({"insert_tank_grip": g}));
+        }
         anyhow::ensure!(
             actions.len() <= 1,
-            "Option „{label}“: höchstens eine Aktion (select_resin, select_printer oder action)"
+            "Option „{label}“: höchstens eine Aktion (select_resin, select_printer, insert_tank_grip oder action)"
         );
         options.push(match actions.pop() {
             Some(action) => json!({"label": label, "action": action}),
@@ -536,6 +615,13 @@ zurück). Ergebnis wie load_mesh.")]
                         cmd["name"] = json!(name);
                     }
                     let v = live.request(cmd)?;
+                    // Werkzeugteile (Kalibrierkörper, Griff zur Tankreinigung) nicht laden: ohne
+                    // Stützen, Risikoprüfung und Löcher; die Sitzung bleibt unverändert
+                    if let Some(name) = v["name"].as_str()
+                        && let Some(kind) = session::orsa_tool_part(live, name)
+                    {
+                        anyhow::bail!("{}", session::tool_part_refusal(name, &kind, s.lang));
+                    }
                     let info = s.load_from_mslicer(&v, a.cosmetic)?;
                     // dort schon vorhandene Stützen (Menüband) gleich mit übernehmen
                     Ok((info, s.sync_from_orsa(live)))
@@ -616,7 +702,8 @@ load_from_mslicer übernimmt vorhandene Sichtflächen automatisch.")]
     }
 
     #[tool(description = "Welche Modelle in ORSA geöffnet sind: Name, Dreiecke, ausgewählt, Größe (mm), Herkunft \
-(file, project, unsaved, assistant = eigene Live-Ansicht). Für load_from_mslicer(name), wenn mehrere offen sind. \
+(file, project, unsaved, assistant = eigene Live-Ansicht), `tool_part` bei Werkzeugteilen (calibration_body, tank_grip: \
+flach ohne Stützen gedruckt – keine Stützen, Risikoprüfung oder Löcher). Für load_from_mslicer(name), wenn mehrere offen sind. \
 Dazu der gewählte Drucker (`printer`: name, confirmed, validated, resolution_px, size_mm, pixel_um, format); \
 confirmed:false = Nutzer hat ihn nicht bewusst gewählt.")]
     async fn mslicer_models(&self) -> Result<CallToolResult, McpError> {
@@ -642,6 +729,44 @@ Wahl des Nutzers – sonst ask_choice mit passenden Profilen. Optionen mit selec
 selbst; dann nicht erneut aufrufen.")]
     async fn select_resin(&self, Parameters(a): Parameters<SelectResinArgs>) -> Result<CallToolResult, McpError> {
         json(self.ask_mslicer(json!({"cmd": "select_resin", "name": a.name})).await)
+    }
+
+    #[tool(description = "Tank reinigen / clean the resin tank: öffnet in ORSA den Dialog „Tankreinigung“ und \
+liefert die Schritte in der Oberflächensprache (`steps`), die Warnung (`warning`), den Hinweis (`hint`), den Menüpfad \
+am Drucker (`printer_menu_path`) sowie `grip_on_plate` / `grip_pending` (Griff liegt auf der Platte bzw. wurde \
+eingefügt und wohl gedruckt). `tab` 2 (reinigen), wenn ein Griff schon da ist oder gedruckt wurde, sonst 1 (Griff \
+drucken). Den Nutzer mit genau diesen `steps` durchführen; keine Belichtungs- oder Reinigungszeiten nennen, nur `hint` \
+weitergeben. Ändert nichts am Projekt.")]
+    async fn tank_cleaning(&self, Parameters(a): Parameters<TankCleaningArgs>) -> Result<CallToolResult, McpError> {
+        if let Some(t) = a.tab
+            && !(1..=2).contains(&t)
+        {
+            return json::<()>(Err(err(format!("tab muss 1 oder 2 sein, nicht {t}"))));
+        }
+        let mut cmd = json!({"cmd": "tank_cleaning"});
+        if let Some(t) = a.tab {
+            cmd["tab"] = json!(t);
+        }
+        json(self.ask_mslicer(cmd).await)
+    }
+
+    #[tool(description = "Griff zur Tankreinigung als Werkzeugteil auf freie Plätze der Platte legen (ein ⌘Z-Schritt; \
+wird flach ohne Stützen gedruckt). NUR nach ausdrücklicher Zustimmung des Nutzers – besser per ask_choice mit einer \
+Option {label:\"Griff hinzufügen\", insert_tank_grip:{count:1}}: dann fügt ORSA beim Klick selbst ein und dieses \
+Werkzeug NICHT erneut aufrufen. `width_mm` (ab 40, ohne Angabe passend zum Drucker), `count` 1–4 (Standard 1). \
+Liefert ids, names, width_mm, count, foot_mm, tab_height_mm, resin_ml, printer_known.")]
+    async fn insert_tank_grip(&self, Parameters(a): Parameters<TankGripArgs>) -> Result<CallToolResult, McpError> {
+        if let Err(e) = a.check() {
+            return json::<()>(Err(err(e)));
+        }
+        let mut cmd = json!({"cmd": "insert_tank_grip"});
+        if let Some(w) = a.width_mm {
+            cmd["width_mm"] = json!(w);
+        }
+        if let Some(c) = a.count {
+            cmd["count"] = json!(c);
+        }
+        json(self.ask_mslicer(cmd).await)
     }
 
     #[tool(description = "Harzwerte als eigenes Profil in ORSA speichern (Datei resins/<id>.toml, wie Slicen › Harz). \
@@ -702,7 +827,9 @@ overwrite:true. Das Profil wird gespeichert, aber NICHT gewählt – select_resi
     #[tool(description = "Rückfrage mit festen Antworten als Knöpfe in ORSA stellen (statt Text wie „wähle unter …“). \
 Für Harz: Optionen mit select_resin (id aus mslicer_resins) plus \"Wie in ORSA eingestellt\". Für den Drucker: \
 Optionen mit select_printer (name aus mslicer_printers) plus {label:\"Anderer …\", action:\"choose_printer\"} \
-(öffnet ORSAs Druckerauswahl) – ORSA setzt Harz bzw. Drucker beim Klick selbst. Höchstens eine Aktion je Option. Richtungen in \
+(öffnet ORSAs Druckerauswahl) – ORSA setzt Harz bzw. Drucker beim Klick selbst. Griff zur Tankreinigung: Option \
+{label:\"Griff hinzufügen\", insert_tank_grip:{count:1}} (Klick = Zustimmung, ORSA fügt selbst ein), Dialog öffnen: \
+action:\"open_tank_cleaning\". Höchstens eine Aktion je Option. Richtungen in \
 Alltagsbegriffen (oben, unten, vorne, …). Kehrt sofort zurück: danach den Zug OHNE weiteren Text beenden – die Antwort \
 kommt als nächste Chat-Nachricht. Im Text nicht auf die Position der Frage verweisen (kein „oben“/„unten“).")]
     async fn ask_choice(&self, Parameters(a): Parameters<AskChoiceArgs>) -> Result<CallToolResult, McpError> {
@@ -812,7 +939,7 @@ Fuß und Raft (je Gruppe) folgen. Report listet Stützen (IDs, Kontakt im Analys
     async fn generate_supports(&self, Parameters(a): Parameters<GenerateArgs>) -> Result<CallToolResult, McpError> {
         // vorher abgleichen: im Menüband gesperrte Stützen bleiben erhalten
         json_noted(
-            self.with_sync("generate_supports", move |s| s.generate_supports(a.rotation_deg, Some(a.support_params()?)), |s, r| {
+            self.with_sync_model("generate_supports", move |s| s.generate_supports(a.rotation_deg, Some(a.support_params()?)), |s, r| {
                 let (open, longest) = (r.unsupported_islands.len(), r.max_support_length_mm);
                 Push::scene(match s.lang {
                     Lang::De => format!("{} Stützen ({} auf Modell), offene Inseln {open}, längste {longest:.0} mm", r.count, r.on_model),
@@ -857,7 +984,7 @@ neu generieren, sonst ≤ 10 Ops aus `ops`; Gelb nur nennen. Im ORSA-Menüband e
     async fn support_risks(&self, Parameters(a): Parameters<RisksArgs>) -> Result<CallToolResult, McpError> {
         let top = a.top.unwrap_or(5).clamp(1, 20);
         json_noted(
-            self.with_sync("support_risks", |s| s.support_risks(), |s, m| {
+            self.with_sync_model("support_risks", |s| s.support_risks(), |s, m| {
                 let (n, tag) = (m.zones.len(), m.tag_in(s.lang));
                 Push::status(if n == 0 { tag } else { format!("{tag} – {n} {}", s.lang.pick("Zone(n)", "zone(s)")) })
             })
@@ -882,6 +1009,7 @@ ORSA bohrt beim Klick selbst. Nie ungefragt add_holes.")]
                 "suggest_holes",
                 move |s, live| {
                     s.sync_from_orsa(live);
+                    s.refuse_tool_part(live)?;
                     s.suggest_holes(live, a.preview)
                 },
                 |s, r| {
@@ -911,6 +1039,7 @@ wird es danach neu geladen: die aktuelle Lage gilt dann als [0, 0, 0].")]
                 "add_holes",
                 move |s, live| {
                     s.sync_from_orsa(live);
+                    s.refuse_tool_part(live)?;
                     let regenerate = a.regenerate_supports.unwrap_or(true);
                     s.add_holes(live, a.holes.as_deref().unwrap_or_default(), a.suggestions.as_deref().unwrap_or_default(), regenerate)
                 },
@@ -1054,7 +1183,7 @@ live im ORSA-Fenster, inkl. Protokoll unten rechts.")]
     router = self.tool_router,
     name = "orsa",
     version = "0.1.0",
-    instructions = "Resin-Slicer-Werkzeuge (ORSA). Ablauf: load_from_mslicer (Modell aus ORSA; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) (in ORSA nur Vorschau; Nutzer uebernimmt, dann apply_orientation) -> generate_supports(preset) -> support_risks (Ampel, Top-Zonen mit ops; Saugnapf/Harzfalle/Hohlraum: Kippen oder per ask_choice Loecher anbieten -> suggest_holes -> add_holes nur nach Zustimmung) -> render (Overlays pruefen) -> edit_supports -> slice. Stuetzen aus dem ORSA-Menueband (erzeugt, gesetzt, geloescht) uebernehmen die Stuetzen-Werkzeuge (support_risks, edit_supports, generate_supports, render, slice, analyze) automatisch, samt Modell. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie ORSA). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
+    instructions = "Resin-Slicer-Werkzeuge (ORSA). Ablauf: load_from_mslicer (Modell aus ORSA; load_mesh nur fuer ausdruecklich genannte Dateien) -> suggest_orientations -> analyze(rotation) (in ORSA nur Vorschau; Nutzer uebernimmt, dann apply_orientation) -> generate_supports(preset) -> support_risks (Ampel, Top-Zonen mit ops; Saugnapf/Harzfalle/Hohlraum: Kippen oder per ask_choice Loecher anbieten -> suggest_holes -> add_holes nur nach Zustimmung) -> render (Overlays pruefen) -> edit_supports -> slice. Stuetzen aus dem ORSA-Menueband (erzeugt, gesetzt, geloescht) uebernehmen die Stuetzen-Werkzeuge (support_risks, edit_supports, generate_supports, render, slice, analyze) automatisch, samt Modell. Sichtflaechen nie in Worten erfragen: pick_visible_faces, danach mslicer_visible_faces. Koordinaten in mm im Analyse-Rahmen: rotiertes Modell, XY zentriert, tiefster Punkt z=0. Rotation = Euler-Grad [x,y,z], R = Rz*Ry*Rx (wie ORSA). Werkzeugteile (tool_part in mslicer_models: Kalibrierkoerper, Griff zur Tankreinigung) bekommen keine Stuetzen, Risikopruefung oder Loecher. Tank reinigen: tank_cleaning (Schritte weitergeben), Griff nur nach Zustimmung (ask_choice mit insert_tank_grip bzw. insert_tank_grip). Schwellen und Abbruchkriterien: CLAUDE.md im Repo."
 )]
 impl ServerHandler for Server {}
 
@@ -1353,5 +1482,173 @@ mod tests {
         assert_eq!(rep["picking"], true);
         assert_eq!(server.state.lock().unwrap().s.picked, vec![bottom]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tankreinigung als Rückfrage: "open_tank_cleaning" und {"insert_tank_grip": {…}} (als
+    /// `action` oder eigenes Feld) gehen als Aktion an ORSA; Werte werden vorher grob geprüft.
+    #[test]
+    fn choice_tip_tank_actions() {
+        let cmd = choice_tip(args(json!({
+            "question": "Griff zur Tankreinigung hinzufügen?",
+            "options": [
+                {"label": "Griff hinzufügen", "insert_tank_grip": {"count": 1}},
+                {"label": "Zwei Griffe", "action": {"insert_tank_grip": {"width_mm": 120, "count": 2}}},
+                {"label": "Standard", "insert_tank_grip": {}},
+                {"label": "Anleitung zeigen", "action": "open_tank_cleaning"},
+                "Nein danke",
+            ],
+        })))
+        .unwrap();
+        assert_eq!(
+            cmd["options"],
+            json!([
+                {"label": "Griff hinzufügen", "action": {"insert_tank_grip": {"count": 1}}},
+                {"label": "Zwei Griffe", "action": {"insert_tank_grip": {"width_mm": 120.0, "count": 2}}},
+                {"label": "Standard", "action": {"insert_tank_grip": {}}},
+                {"label": "Anleitung zeigen", "action": "open_tank_cleaning"},
+                "Nein danke",
+            ])
+        );
+        let bad = |o: Value| choice_tip(args(json!({"question": "x", "options": [o, "b"]}))).is_err();
+        assert!(bad(json!({"label": "a", "insert_tank_grip": {"count": 5}})));
+        assert!(bad(json!({"label": "a", "insert_tank_grip": {"width_mm": 10}})));
+        assert!(bad(json!({"label": "a", "insert_tank_grip": {}, "action": "open_tank_cleaning"})));
+        assert!(bad(json!({"label": "a", "insert_tank_grip": {}, "action": {"insert_tank_grip": {}}})));
+        assert!(bad(json!({"label": "a", "insert_tank_grip": {}, "select_resin": "r"})));
+    }
+
+    fn test_server(port: u16) -> Server {
+        Server {
+            state: Arc::new(Mutex::new(State { s: Session::default(), live: LiveLink::new(false, port, None) })),
+            tool_router: Server::tool_router(),
+        }
+    }
+
+    fn first_text(r: &CallToolResult) -> String {
+        serde_json::to_value(&r.content[0]).unwrap()["text"].as_str().unwrap_or_default().to_owned()
+    }
+
+    /// tank_cleaning und insert_tank_grip gehen mit denselben Werten an ORSA; die Antwort kommt
+    /// unverändert zurück; ungültige Werte gar nicht erst.
+    #[tokio::test]
+    async fn tank_tools_forward_to_orsa() {
+        let (port, rx) = live::tests::fake_gui_with(|v| match v["cmd"].as_str().unwrap() {
+            "tank_cleaning" => format!(
+                "ok {}",
+                json!({"opened": true, "grip_on_plate": false, "grip_pending": true, "steps": ["Handschuhe anziehen."],
+                       "warning": "Kein Metall.", "hint": "Reißt die Folie …", "printer_menu_path": "Werkzeuge › Tankreinigung"})
+            ),
+            "insert_tank_grip" => format!(
+                "ok {}",
+                json!({"ids": [3, 4], "names": ["Griff 1", "Griff 2"], "width_mm": v["width_mm"], "count": v["count"],
+                       "resin_ml": 4.2, "tool_part": "tank_grip"})
+            ),
+            _ => "ok".into(),
+        });
+        let server = test_server(port);
+        let next = |name: &str| {
+            std::iter::from_fn(|| rx.recv_timeout(std::time::Duration::from_secs(2)).ok()).find(|c| c["cmd"] == name)
+        };
+
+        let r = server.tank_cleaning(Parameters(TankCleaningArgs { tab: Some(2) })).await.unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        let v: Value = serde_json::from_str(&first_text(&r)).unwrap();
+        assert_eq!(v["steps"][0], "Handschuhe anziehen.");
+        assert_eq!(v["hint"], "Reißt die Folie …");
+        assert_eq!(next("tank_cleaning").unwrap()["tab"], 2);
+        let r = server.tank_cleaning(Parameters(TankCleaningArgs { tab: None })).await.unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        assert!(next("tank_cleaning").unwrap().get("tab").is_none());
+        let r = server.tank_cleaning(Parameters(TankCleaningArgs { tab: Some(3) })).await.unwrap();
+        assert_eq!(r.is_error, Some(true));
+
+        let r = server
+            .insert_tank_grip(Parameters(TankGripArgs { width_mm: Some(120.0), count: Some(2) }))
+            .await
+            .unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        let v: Value = serde_json::from_str(&first_text(&r)).unwrap();
+        assert_eq!(v["ids"], json!([3, 4]));
+        let sent = next("insert_tank_grip").unwrap();
+        assert_eq!((sent["width_mm"].as_f64(), sent["count"].as_u64()), (Some(120.0), Some(2)));
+        let r = server.insert_tank_grip(Parameters(TankGripArgs::default())).await.unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        let sent = next("insert_tank_grip").unwrap();
+        assert!(sent.get("width_mm").is_none() && sent.get("count").is_none(), "{sent}");
+        for bad in [TankGripArgs { width_mm: None, count: Some(0) }, TankGripArgs { width_mm: Some(20.0), count: None }] {
+            let r = server.insert_tank_grip(Parameters(bad)).await.unwrap();
+            assert_eq!(r.is_error, Some(true));
+        }
+        assert!(next("insert_tank_grip").is_none(), "ungültige Werte nicht gesendet");
+    }
+
+    /// Werkzeugteile (tool_part in list_models): load_from_mslicer lädt sie nicht, und Stützen,
+    /// Risikoprüfung und Löcher lehnen sie mit klarer Meldung ab (statt z. B. eines Saugnapfs in der
+    /// „8“ eines Kalibrierkörpers). Gewöhnliche Modelle bleiben unberührt, auch bei gleichem Namen.
+    #[tokio::test]
+    async fn tool_parts_get_no_supports_risks_or_holes() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let dir = std::env::temp_dir().join(format!("orsa-mcp-toolpart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stl = dir.join("Körper.stl");
+        let cube = meshkit::primitives::cuboid(meshkit::V3::zeros(), meshkit::V3::repeat(10.0));
+        meshkit::stl::write_binary(&stl, &cube).unwrap();
+        let path = stl.display().to_string();
+        // 0 = gewöhnlich, 1 = Kalibrierkörper, 2 = gleicher Name auch als gewöhnliches Modell
+        let mode = Arc::new(AtomicU8::new(1));
+        let m = mode.clone();
+        let (port, _rx) = live::tests::fake_gui_with(move |v| match v["cmd"].as_str().unwrap() {
+            "export_model" => format!("ok {}", json!({"path": path, "name": "Kalibrierkörper 1", "triangles": 12, "id": 7})),
+            "list_models" => {
+                let body = json!({"name": "Kalibrierkörper 1", "triangles": 12, "tool_part": "calibration_body"});
+                let plain = json!({"name": "Kalibrierkörper 1", "triangles": 12});
+                let models = match m.load(Ordering::SeqCst) {
+                    0 => json!([plain]),
+                    1 => json!([body, {"name": "Griff", "tool_part": "tank_grip"}]),
+                    _ => json!([body, plain]),
+                };
+                format!("ok {}", json!({"models": models}))
+            }
+            _ => "ok".into(),
+        });
+        let server = test_server(port);
+        let refused = |r: &CallToolResult| {
+            let t = first_text(r);
+            r.is_error == Some(true) && (t.contains("Werkzeugteil") || t.contains("tool part")) && t.contains("Kalibrierkörper 1")
+        };
+
+        let r = server.load_from_mslicer(Parameters(LoadFromMslicerArgs { name: None, cosmetic: None })).await.unwrap();
+        assert!(refused(&r), "{r:?}");
+        assert!(server.state.lock().unwrap().s.mesh.is_none(), "Sitzung unverändert");
+
+        mode.store(2, Ordering::SeqCst);
+        let r = server.load_from_mslicer(Parameters(LoadFromMslicerArgs { name: None, cosmetic: None })).await.unwrap();
+        assert_ne!(r.is_error, Some(true), "gleicher Name auch gewöhnlich: laden: {r:?}");
+        mode.store(0, Ordering::SeqCst);
+        let r = server.generate_supports(Parameters(serde_json::from_value(json!({})).unwrap())).await.unwrap();
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+
+        // in ORSA inzwischen ein Werkzeugteil (z. B. Projekt neu geladen): alles ablehnen
+        mode.store(1, Ordering::SeqCst);
+        let r = server.generate_supports(Parameters(serde_json::from_value(json!({})).unwrap())).await.unwrap();
+        assert!(refused(&r), "{r:?}");
+        let r = server.support_risks(Parameters(RisksArgs { top: None })).await.unwrap();
+        assert!(refused(&r), "{r:?}");
+        let r = server.suggest_holes(Parameters(SuggestHolesArgs { preview: Some(false) })).await.unwrap();
+        assert!(refused(&r), "{r:?}");
+        let r = server
+            .add_holes(Parameters(serde_json::from_value(json!({"suggestions": [0]})).unwrap()))
+            .await
+            .unwrap();
+        assert!(refused(&r), "{r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_part_refusal_texts() {
+        let de = session::tool_part_refusal("K", "calibration_body", Lang::De);
+        assert!(de.contains("Kalibrierkörper") && de.contains("ohne Stützen"), "{de}");
+        let en = session::tool_part_refusal("G", "tank_grip", Lang::En);
+        assert!(en.contains("tank-cleaning grip") && en.contains("without supports"), "{en}");
     }
 }

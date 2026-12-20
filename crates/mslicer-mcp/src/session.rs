@@ -938,6 +938,49 @@ impl From<&profile::Current> for PrinterState {
     }
 }
 
+/// Art des Werkzeugteils (`tool_part` aus `list_models`: `calibration_body` | `tank_grip`) des
+/// ORSA-Modells `name`. `None` bei gewöhnlichen Modellen, unbekanntem Namen, ohne erreichbares
+/// ORSA oder bei einer älteren ORSA ohne das Feld. Tragen mehrere Modelle den Namen, zählt es nur,
+/// wenn alle Werkzeugteile sind (ein gewöhnliches Modell wird nie gesperrt).
+pub fn orsa_tool_part(live: &mut LiveLink, name: &str) -> Option<String> {
+    let v = live.request(serde_json::json!({"cmd": "list_models"})).ok()?;
+    let same: Vec<&serde_json::Value> = v["models"].as_array()?.iter().filter(|m| m["name"] == name).collect();
+    let kinds: Vec<&str> = same.iter().filter_map(|m| m["tool_part"].as_str()).collect();
+    (!same.is_empty() && kinds.len() == same.len()).then(|| kinds[0].to_owned())
+}
+
+/// Meldung für Werkzeuge, die an Werkzeugteilen nichts tun (Stützen, Risiken, Löcher, Laden).
+pub fn tool_part_refusal(name: &str, kind: &str, lang: Lang) -> String {
+    let what = match (kind, lang) {
+        ("calibration_body", Lang::De) => "ein Kalibrierkörper",
+        ("calibration_body", Lang::En) => "a calibration body",
+        ("tank_grip", Lang::De) => "ein Griff zur Tankreinigung",
+        ("tank_grip", Lang::En) => "a tank-cleaning grip",
+        (_, Lang::De) => "ein Werkzeugteil",
+        (_, Lang::En) => "a tool part",
+    };
+    match lang {
+        Lang::De => format!(
+            "„{name}“ ist {what} (Werkzeugteil) und wird flach ohne Stützen gedruckt – keine Stützen, Risikoprüfung oder Löcher. Nichts zu tun."
+        ),
+        Lang::En => format!(
+            "“{name}” is {what} (tool part) and is printed flat without supports – no supports, risk checks or holes. Nothing to do."
+        ),
+    }
+}
+
+impl Session {
+    /// Fehler, wenn das geladene ORSA-Modell ein Werkzeugteil ist (Kalibrierkörper, Griff zur
+    /// Tankreinigung): dafür gibt es keine Stützen, Risikoprüfung und Löcher.
+    pub fn refuse_tool_part(&self, live: &mut LiveLink) -> Result<()> {
+        let Some(m) = &self.mslicer else { return Ok(()) };
+        match orsa_tool_part(live, &m.name) {
+            Some(kind) => bail!("{}", tool_part_refusal(&m.name, &kind, self.lang)),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Oberflächensprache laut ORSA-Auswahl (`current.toml`, Feld `ui_language`); fehlt die Datei
 /// oder das Feld (ältere ORSA): Deutsch. Billig genug für jeden Werkzeugaufruf.
 pub fn ui_language() -> Lang {

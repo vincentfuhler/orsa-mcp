@@ -111,6 +111,7 @@ fn tools_listed() {
             "ask_choice",
             "edit_supports",
             "generate_supports",
+            "insert_tank_grip",
             "live_view",
             "load_from_mslicer",
             "load_mesh",
@@ -126,7 +127,8 @@ fn tools_listed() {
             "slice",
             "suggest_holes",
             "suggest_orientations",
-            "support_risks"
+            "support_risks",
+            "tank_cleaning"
         ]
     );
 }
