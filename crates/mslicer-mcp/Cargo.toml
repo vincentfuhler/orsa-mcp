@@ -31,3 +31,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std"] }
 
 [dev-dependencies]
 testmodels.workspace = true
+
+# ORSA: Versionsressource der orsa-mcp.exe (Produktname, Version) für die Code-Signatur;
+# nur auf Windows-Hosts gebraucht (rc.exe), siehe build.rs.
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1.12"
